@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+from contextvars import ContextVar
 import hashlib
 import json
 import os
@@ -15,6 +16,7 @@ import threading
 import time
 import uuid
 from multiprocessing.connection import Client, Listener
+from multiprocessing.reduction import ForkingPickler
 from typing import Any, Dict, List, Optional
 
 from pycloud_parallel.data.ref import DataRef, maybe_data_ref
@@ -29,6 +31,13 @@ from pycloud_parallel.controlplane.serialization import (
     LOCAL_IPC_SERIALIZATION_MODE,
     validate_inline_payload_size,
 )
+
+
+_LOCAL_IPC_CALL = ContextVar("pycloud_local_ipc_call", default=False)
+
+
+def is_local_ipc_call() -> bool:
+    return _LOCAL_IPC_CALL.get()
 
 
 _REGISTRY_VERSION = 1
@@ -460,7 +469,7 @@ def inspect_local_services(*, timeout_sec: float = 0.5) -> list[Dict[str, object
 def cleanup_stale_local_services(*, timeout_sec: float = 0.5) -> list[Dict[str, object]]:
     removed: list[Dict[str, object]] = []
     for row in inspect_local_services(timeout_sec=timeout_sec):
-        if bool(row.get("alive", False)):
+        if bool(row.get("alive", False)) or not _local_service_stale_reason(row):
             continue
         service_name = str(row.get("service_name", "") or "").strip()
         if service_name:
@@ -591,10 +600,14 @@ def _stream_once(meta: Dict[str, object], request: Dict[str, object], *, timeout
 def _is_metadata_alive(service_name: str, *, timeout_sec: float = 1.0) -> bool:
     try:
         meta = _read_metadata(service_name)
+    except (FileNotFoundError, ValueError):
+        return False
+    try:
         resp = _call_once(meta, {"action": "ping"}, timeout_sec=timeout_sec)
         return bool(resp.get("ok", False))
     except Exception:
-        return False
+        return not _local_service_stale_reason(meta)
+
 
 
 class LocalServiceIpcServer:
@@ -746,12 +759,16 @@ class LocalServiceIpcServer:
             payload = request.get("payload_transport")
             if payload is None:
                 payload = dict(request.get("payload", {}) or {})
-            _node_key, body = self.node.call_balanced(
-                str(request.get("method", "") or ""),
-                payload,
-                timeout_sec=max(0.1, float(request.get("timeout_sec", 60.0) or 60.0)),
-                serialization_mode=str(request.get("serialization_mode", "") or ""),
-            )
+            token = _LOCAL_IPC_CALL.set(True)
+            try:
+                _node_key, body = self.node.call_balanced(
+                    str(request.get("method", "") or ""),
+                    payload,
+                    timeout_sec=max(0.1, float(request.get("timeout_sec", 60.0) or 60.0)),
+                    serialization_mode=str(request.get("serialization_mode", "") or ""),
+                )
+            finally:
+                _LOCAL_IPC_CALL.reset(token)
             return {"ok": True, "response": body}
         if action == "fetch_result_data":
             return {"ok": True, "data": self.node.fetch_result_data(request.get("value"))}
@@ -817,7 +834,7 @@ class LocalServiceClient:
                 break
             except Exception as exc:
                 last_exc = exc
-                with contextlib.suppress(Exception):
+                if _local_service_stale_reason(candidate_meta):
                     _discard_metadata_if_current(self.service_name, candidate_meta)
                 if time.monotonic() >= deadline:
                     raise RuntimeError(
@@ -846,9 +863,11 @@ class LocalServiceClient:
             self._thread_conns[thread_id] = (current_token, conn)
         return conn
 
-    def _request_via_connection(self, conn: Any, request: Dict[str, object], *, timeout_sec: float) -> Dict[str, object]:
-        conn.send(dict(request or {}))
-        if not conn.poll(max(0.1, float(timeout_sec or self.timeout_sec))):
+    def _request_via_connection(self, conn: Any, message: memoryview, *, timeout_sec: float) -> Dict[str, object]:
+        deadline = time.monotonic() + timeout_sec
+        conn.send_bytes(message)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not conn.poll(remaining):
             raise TimeoutError("local service IPC request timed out")
         response = conn.recv()
         if not isinstance(response, dict):
@@ -856,13 +875,20 @@ class LocalServiceClient:
         return response
 
     def _request(self, action: str, **kwargs: object) -> Dict[str, object]:
-        request = {"action": action, **kwargs}
-        deadline = time.monotonic() + self.timeout_sec
+        message = ForkingPickler.dumps({"action": action, **kwargs})
+        deadline = time.monotonic() + max(0.1, float(kwargs.get("timeout_sec", self.timeout_sec)))
         first_exc: Optional[BaseException] = None
         while True:
             try:
-                response = self._request_via_connection(self._get_thread_conn(), request, timeout_sec=self.timeout_sec)
+                conn = self._get_thread_conn()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("local service IPC request timed out")
+                response = self._request_via_connection(conn, message, timeout_sec=remaining)
                 break
+            except TimeoutError:
+                self._close_thread_conn(threading.get_ident())
+                raise
             except Exception as exc:
                 if first_exc is None:
                     first_exc = exc
@@ -871,7 +897,8 @@ class LocalServiceClient:
                 try:
                     refreshed_meta = _read_metadata(self.service_name)
                 except Exception:
-                    _discard_metadata_if_current(self.service_name, previous_meta)
+                    if _local_service_stale_reason(previous_meta):
+                        _discard_metadata_if_current(self.service_name, previous_meta)
                     raise RuntimeError(
                         f"local service IPC unavailable for service_name={self.service_name!r}; "
                         "the local service process is not running"
@@ -881,13 +908,15 @@ class LocalServiceClient:
                     if time.monotonic() < deadline:
                         time.sleep(LOCAL_IPC_CONNECT_RETRY_INTERVAL_SEC)
                         continue
-                    _discard_metadata_if_current(self.service_name, previous_meta)
+                    if _local_service_stale_reason(previous_meta):
+                        _discard_metadata_if_current(self.service_name, previous_meta)
                     raise RuntimeError(
                         f"local service IPC unavailable for service_name={self.service_name!r}; "
-                        "removed stale local service registry entry after repeated connection failures"
+                        "repeated IPC connection failures"
                     ) from first_exc
                 if time.monotonic() >= deadline:
-                    _discard_metadata_if_current(self.service_name, self._meta)
+                    if _local_service_stale_reason(self._meta):
+                        _discard_metadata_if_current(self.service_name, self._meta)
                     raise RuntimeError(
                         f"local service IPC unavailable for service_name={self.service_name!r}; "
                         "the replacement local service process is not accepting connections"
@@ -964,28 +993,35 @@ class LocalServiceClient:
             "serialization_mode": LOCAL_IPC_SERIALIZATION_MODE,
         }
         try:
-            yield from _stream_once(self._meta, request, timeout_sec=max(self.timeout_sec, float(timeout_sec or 0.0)))
+            yield from _stream_once(self._meta, request, timeout_sec=float(request["timeout_sec"]))
+        except TimeoutError:
+            raise
         except Exception as first_exc:
             previous_meta = dict(self._meta)
             try:
                 refreshed_meta = _read_metadata(self.service_name)
             except Exception:
-                _discard_metadata_if_current(self.service_name, previous_meta)
+                if _local_service_stale_reason(previous_meta):
+                    _discard_metadata_if_current(self.service_name, previous_meta)
                 raise RuntimeError(
                     f"local service IPC unavailable for service_name={self.service_name!r}; "
                     "the local service process is not running"
                 ) from first_exc
             self._meta = refreshed_meta
             if str(refreshed_meta.get("ipc_token", "") or "") == str(previous_meta.get("ipc_token", "") or ""):
-                _discard_metadata_if_current(self.service_name, previous_meta)
+                if _local_service_stale_reason(previous_meta):
+                    _discard_metadata_if_current(self.service_name, previous_meta)
                 raise RuntimeError(
                     f"local service IPC unavailable for service_name={self.service_name!r}; "
-                    "removed stale local service registry entry"
+                    "IPC stream failed"
                 ) from first_exc
             try:
-                yield from _stream_once(self._meta, request, timeout_sec=max(self.timeout_sec, float(timeout_sec or 0.0)))
+                yield from _stream_once(self._meta, request, timeout_sec=float(request["timeout_sec"]))
+            except TimeoutError:
+                raise
             except Exception as second_exc:
-                _discard_metadata_if_current(self.service_name, self._meta)
+                if _local_service_stale_reason(self._meta):
+                    _discard_metadata_if_current(self.service_name, self._meta)
                 raise RuntimeError(
                     f"local service IPC unavailable for service_name={self.service_name!r}; "
                     "the replacement local service process is not accepting connections"
@@ -1013,13 +1049,28 @@ class LocalServiceClient:
         return _resolve_single_data_ref(ref, object_dir=object_dir)
 
     def download_result_to_file(self, response_or_data: object, *, target_path: str):
-        data = self.fetch_result_data(response_or_data)
-        path = Path(target_path)
-        if isinstance(data, (bytes, bytearray, memoryview)):
-            path.write_bytes(bytes(data))
-        else:
-            path.write_text(str(data), encoding="utf-8")
-        return path
+        from dataclasses import replace
+        from pycloud_parallel.controlplane.result_download import write_download
+
+        ref = maybe_data_ref(response_or_data)
+        if ref is None and isinstance(response_or_data, dict):
+            ref = maybe_data_ref(response_or_data.get("data"))
+        if ref is None and isinstance(response_or_data, dict) and isinstance(response_or_data.get("data"), dict):
+            ref = maybe_data_ref(response_or_data["data"].get("data"))
+        if ref is None:
+            data = self.fetch_result_data(response_or_data)
+            path = Path(target_path)
+            if isinstance(data, (bytes, bytearray, memoryview)):
+                path.write_bytes(data)
+            else:
+                path.write_text(str(data), encoding="utf-8")
+            return path
+        root = self._meta.get("object_dir")
+        if not root:
+            raise ValueError("local service has no object directory")
+        source = _resolve_single_data_ref(replace(ref, materialize_as="path"), object_dir=root)
+        with source.open("rb") as fp:
+            return write_download(fp, target_path, object_id=ref.object_id, size_bytes=ref.size_bytes)
 
 
 def start_local_service_ipc(*, node: Any, service_name: str) -> LocalServiceIpcServer:

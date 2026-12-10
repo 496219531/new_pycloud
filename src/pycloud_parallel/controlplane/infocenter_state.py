@@ -8,6 +8,7 @@ import tempfile
 import contextlib
 import heapq
 import threading
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
@@ -860,28 +861,17 @@ class InfoCenterState:
             return entry
 
     def touch_data_ref_record(self, ref_id: str) -> DataRegistryEntry:
-        entry = self.resolve_data_ref_record(ref_id)
-        now = utc_now()
-        updated = DataRegistryEntry(
-            ref_id=entry.ref_id,
-            storage_id=entry.storage_id,
-            logical_type=entry.logical_type,
-            format=entry.format,
-            size_bytes=entry.size_bytes,
-            materialize_as=entry.materialize_as,
-            locator_kind=entry.locator_kind,
-            locator_token=entry.locator_token,
-            consume_on_read=entry.consume_on_read,
-            node_id=entry.node_id,
-            node_instance_id=entry.node_instance_id,
-            control_addr=entry.control_addr,
-            replicas=entry.replicas,
-            created_at=entry.created_at,
-            last_at=now,
-            ttl_sec=entry.ttl_sec,
-        )
+        normalized = str(ref_id or "").strip()
+        if not normalized:
+            raise KeyError("ref_id is required")
         with self._lock:
-            self._data_refs[entry.ref_id] = updated
+            now = utc_now()
+            entry = self._data_refs.get(normalized)
+            if entry is None or self._data_ref_is_expired_locked(entry, now=now):
+                self._data_refs.pop(normalized, None)
+                raise KeyError("data ref not found")
+            updated = replace(entry, last_at=now)
+            self._data_refs[normalized] = updated
         return updated
 
     def release_data_ref_record(self, ref_id: str) -> bool:

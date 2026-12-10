@@ -9,8 +9,8 @@ from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
-from pycloud_parallel.controlplane.client_transport import _materialize_downloaded_result
-from pycloud_parallel.controlplane.config import OBJECT_CHUNK_SIZE_BYTES
+from pycloud_parallel.controlplane.result_download import write_download
+from pycloud_parallel.controlplane.client_transport import _materialize_temporary_result
 from pycloud_parallel.controlplane.http_client import _friendly_http_connect_error, target_to_base_url
 from pycloud_parallel.data.ref import DataRef, maybe_data_ref
 
@@ -36,12 +36,7 @@ class DataPlaneClient:
         req = Request(url, method="GET", headers=headers)
         try:
             with urlopen(req, timeout=self.timeout_sec) as resp:
-                with open(path, "wb") as fp:
-                    while True:
-                        chunk = resp.read(max(1, int(OBJECT_CHUNK_SIZE_BYTES)))
-                        if not chunk:
-                            break
-                        fp.write(chunk)
+                write_download(resp, path, object_id=data_ref.object_id, size_bytes=data_ref.size_bytes)
         except HTTPError as exc:
             try:
                 body = json.loads((exc.read() or b"{}").decode("utf-8") or "{}")
@@ -64,7 +59,7 @@ class DataPlaneClient:
         tmp.close()
         try:
             self.download_ref_to_file(data_ref, target_path=str(tmp_path))
-            return _materialize_downloaded_result(tmp_path, result_ref=data_ref)
+            return _materialize_temporary_result(tmp_path, result_ref=data_ref)
         except Exception:
             tmp_path.unlink(missing_ok=True)
             raise

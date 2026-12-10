@@ -3816,6 +3816,12 @@ def test_native_task_pool_session_iter_and_collect_results_consume_incrementally
     assert [item.task_id for item in second_batch] == ["task-3"]
     assert session._pending_task_ids == set()  # noqa: SLF001
 
+    pool._results = [pb2.TaskResult(task_id=f"task-{idx}", status=pb2.TASK_STATUS_SUCCEEDED) for idx in range(3)]
+    session._pending_task_ids = {item.task_id for item in pool._results}
+    filtered = session.collect_data(task_ids={"task-1", "task-2"}, limit=1, timeout_sec=0.2, wait_ms=0)
+    assert [task_id for task_id, _ in filtered] == ["task-1", "task-2"]
+    assert [item.task_id for item in session.collect_results()] == ["task-0"]
+
 
 def test_native_task_pool_results_ignore_untrusted_node_before_task_id_match() -> None:
     from pycloud_parallel import TaskPool
@@ -3922,7 +3928,7 @@ def test_native_task_pool_session_collect_results_with_none_waits_pending_result
     )
     session._pending_task_ids = {"task-1", "task-2"}  # noqa: SLF001
 
-    out = session.collect_results(max_count=None, timeout_sec=0.1)
+    out = session.collect_results(max_count=None, timeout_sec=0.1, limit=1)
     assert [item.task_id for item in out] == ["task-1", "task-2"]
     assert session._pending_task_ids == set()  # noqa: SLF001
 
@@ -4216,7 +4222,7 @@ def test_native_task_pool_session_submit_payloads_keeps_round_robin_without_poll
     assert session._pending_task_ids == set(resp_task.task_id for resp_task in resp.accepted)  # noqa: SLF001
 
 
-def test_native_task_pool_session_imap_unordered_rotates_poll_order() -> None:
+def test_native_task_pool_session_imap_waits_on_inflight_node() -> None:
     from pycloud_parallel import TaskPool
 
     pull_calls: list[tuple[str, int]] = []
@@ -4260,10 +4266,7 @@ def test_native_task_pool_session_imap_unordered_rotates_poll_order() -> None:
             )
         )
 
-    assert [node_id for node_id, _wait_ms in pull_calls[:2]] == ["node-1", "node-2"]
-    assert sum(1 for _node_id, wait_ms in pull_calls[:2] if wait_ms == 1) == 1
-    assert sum(1 for _node_id, wait_ms in pull_calls[:2] if wait_ms == 0) == 1
-    assert len(pull_calls) >= 2
+    assert pull_calls[0] == ("node-1", 1)
 
 
 def test_native_task_pool_session_collect_results_waits_on_one_node_per_round() -> None:
@@ -4295,16 +4298,55 @@ def test_native_task_pool_session_collect_results_waits_on_one_node_per_round() 
 
     assert session.collect_results(timeout_sec=0.05, wait_ms=7) == []
 
-    assert len(pull_calls) >= 2
-    assert [node_id for node_id, _wait_ms in pull_calls[:2]] == ["node-1", "node-2"]
-    assert sum(1 for _node_id, wait_ms in pull_calls[:2] if wait_ms == 7) == 1
-    assert sum(1 for _node_id, wait_ms in pull_calls[:2] if wait_ms == 0) == 1
+    assert pull_calls
+    assert pull_calls[0] == ("node-2", 7)
+    assert all(node == "node-2" and 0 <= wait <= 7 for node, wait in pull_calls)
+
+
+@pytest.mark.parametrize("ready_immediately", [True, False])
+def test_collect_results_probes_nodes_before_long_poll(ready_immediately) -> None:
+    from pycloud_parallel import TaskPool
+
+    calls = []
+
+    def pool(node):
+        def pull_results(*, limit, wait_ms, cursor):
+            calls.append((node, wait_ms))
+            ready = (node == "fast" and ready_immediately) or wait_ms > 0
+            results = [pb2.TaskResult(task_id=node)] if ready else []
+            return pb2.PullResultsResponse(ok=True, results=results)
+
+        return SimpleNamespace(
+            owner_client_id="owner",
+            code_version="sha256:test",
+            heartbeat_timeout_sec=30,
+            _client=SimpleNamespace(),
+            pull_results=pull_results,
+        )
+
+    session = TaskPool(
+        pools={"slow": pool("slow"), "fast": pool("fast")},
+        nodes={},
+        task_method="run",
+        job_id="ready",
+    )
+    session._pending_task_ids = {"fast", "slow"}
+    session._pending_task_node_ids = {"fast": "fast", "slow": "slow"}
+    result = session.collect_results(max_count=1)
+    if ready_immediately:
+        assert result[0].task_id == "fast"
+        assert calls == [("slow", 0), ("fast", 0)]
+    else:
+        assert result[0].task_id == "slow"
+        assert calls == [("slow", 0), ("fast", 0), ("slow", 500)]
 
 
 def test_native_task_pool_session_imap_unordered_refills_fast_node() -> None:
     from pycloud_parallel import TaskPool
 
     submitted_by_node: dict[str, list[str]] = {"node-slow": [], "node-fast": []}
+
+    calls = []
 
     class _Pool:
         owner_client_id = "owner"
@@ -4334,6 +4376,7 @@ def test_native_task_pool_session_imap_unordered_refills_fast_node() -> None:
             )
 
         def pull_results(self, limit=100, wait_ms=0, cursor=""):
+            calls.append((self.node_id, wait_ms))
             ready: list[pb2.TaskResult] = []
             kept: list[list[object]] = []
             for task_id, remaining in self._inflight:
@@ -4371,6 +4414,7 @@ def test_native_task_pool_session_imap_unordered_refills_fast_node() -> None:
         )
     )
 
+    assert calls[:2] == [("node-slow", 0), ("node-fast", 0)]
     assert len(items) == 6
     assert len(submitted_by_node["node-fast"]) == 4
     assert len(submitted_by_node["node-slow"]) == 2
@@ -5525,6 +5569,7 @@ def test_native_task_pool_imap_unordered_retries_accepted_task_after_result_time
                 result_timeout_sec=0.05,
                 wait_ms=1,
                 max_infra_retries=1,
+                retry_on_result_timeout=True,
             )
         )
 
@@ -5604,6 +5649,7 @@ def test_native_task_pool_imap_unordered_spreads_result_timeout_retries() -> Non
                 result_timeout_sec=0.05,
                 wait_ms=1,
                 max_infra_retries=1,
+                retry_on_result_timeout=True,
             )
         )
 
@@ -5671,6 +5717,7 @@ def test_native_task_pool_imap_unordered_spreads_timeout_retries_when_all_nodes_
             result_timeout_sec=0.05,
             wait_ms=1,
             max_infra_retries=1,
+            retry_on_result_timeout=True,
         )
     )
 
@@ -6550,3 +6597,101 @@ def test_native_task_pool_async_batch_helpers_exist() -> None:
     assert collected == []
     mocked_map.assert_called_once()
     mocked_collect.assert_called_once()
+
+
+@pytest.mark.parametrize("ready", [True, False])
+def test_slow_first_batch_has_full_result_window_and_no_implicit_replay(ready):
+    from pycloud_parallel import TaskPool
+
+    calls = []
+    polls = 0
+
+    def submit(tasks, *, job_id, timeout_sec):
+        calls.append((tasks[0].task_id, timeout_sec))
+        return pb2.SubmitTasksResponse(ok=True, accepted=[pb2.TaskAccepted(task_id=tasks[0].task_id)])
+
+    def pull(**kwargs):
+        nonlocal polls
+        polls += 1
+        results = []
+        if ready and polls >= 2:
+            results.append(pb2.TaskResult(task_id=calls[0][0], status=pb2.TASK_STATUS_SUCCEEDED))
+        return pb2.PullResultsResponse(ok=True, results=results)
+
+    pool = SimpleNamespace(
+        owner_client_id="owner", code_version="test", worker_count=1, heartbeat_timeout_sec=30,
+        _client=SimpleNamespace(fetch_result_data=lambda *args, **kwargs: 42),
+        submit_tasks=submit, pull_results=pull,
+    )
+    session = TaskPool(pools={"node": pool}, nodes={}, task_method="run", job_id="slow")
+    build = session._build_task_submit_item_for_node
+
+    def slow_build(**kwargs):
+        time.sleep(0.15)
+        return build(**kwargs)
+
+    with patch.object(session, "_build_task_submit_item_for_node", side_effect=slow_build):
+        stream = session.imap_unordered([{"x": 1}], result_timeout_sec=0.1, submit_timeout_sec=1.25, wait_ms=1)
+        if ready:
+            assert list(stream) == [(0, 42)]
+        else:
+            with pytest.raises(TimeoutError):
+                list(stream)
+    assert calls == [("slow-task-0001", 1.25)]
+
+
+@pytest.mark.parametrize("method,iterator,partial", [
+    ("wait_for_results", "iter_results", pb2.TaskResult(task_id="a", status=pb2.TASK_STATUS_SUCCEEDED)),
+    ("wait_for_data", "iter_data", ("a", 123)),
+])
+def test_wait_for_expected_count_exposes_partial_results(method, iterator, partial):
+    from pycloud_parallel import TaskPool
+
+    pool = SimpleNamespace(owner_client_id="owner", code_version="test", heartbeat_timeout_sec=30)
+    session = TaskPool(pools={"node": pool}, nodes={}, task_method="run", job_id="partial")
+    events = []
+    with patch.object(session, iterator, return_value=iter([partial])):
+        with pytest.raises(TimeoutError, match="expected 2 results, received 1") as exc:
+            getattr(session, method)(expected_count=2, progress=events.append)
+    assert events[-1].phase == "failed"
+    assert exc.value.partial_results == ([123] if method == "wait_for_data" else [partial])
+
+
+@pytest.mark.parametrize("fail_submit", [False, True])
+def test_transport_timeout_does_not_duplicate_submission(fail_submit):
+    from pycloud_parallel import TaskPool
+
+    submitted = []
+    reads = 0
+
+    def submit(tasks, **kwargs):
+        submitted.extend(task.task_id for task in tasks)
+        if fail_submit:
+            try:
+                raise TimeoutError("socket read timed out")
+            except TimeoutError as exc:
+                raise RuntimeError("HTTP request failed") from exc
+        return pb2.SubmitTasksResponse(ok=True, accepted=[pb2.TaskAccepted(task_id=tasks[0].task_id)])
+
+    def pull(**kwargs):
+        nonlocal reads
+        reads += 1
+        if reads == 1:
+            raise TimeoutError("temporary read timeout")
+        return pb2.PullResultsResponse(
+            ok=True, results=[pb2.TaskResult(task_id=submitted[0], status=pb2.TASK_STATUS_SUCCEEDED)]
+        )
+
+    pool = SimpleNamespace(
+        owner_client_id="owner", code_version="test", worker_count=1, heartbeat_timeout_sec=30,
+        _client=SimpleNamespace(fetch_result_data=lambda *args, **kwargs: 42),
+        submit_tasks=submit, pull_results=pull,
+    )
+    session = TaskPool(pools={"one": pool, "two": pool}, nodes={}, task_method="run", job_id="ack")
+    stream = session.imap_unordered([{"x": 1}], max_in_flight=1, result_timeout_sec=1, wait_ms=1)
+    if fail_submit:
+        with pytest.raises(TimeoutError, match="acceptance unknown"):
+            list(stream)
+    else:
+        assert list(stream) == [(0, 42)]
+    assert len(submitted) == 1

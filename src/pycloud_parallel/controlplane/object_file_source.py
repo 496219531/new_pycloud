@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import json
+import io
 import os
 import tempfile
 from pathlib import Path
@@ -8,8 +8,7 @@ from typing import Any, Callable
 
 from pycloud_parallel.controlplane.serialization import (
     dataframe_bundle_parquet_frame,
-    serialize_dataframe_bundle,
-    serialize_series_bundle,
+    write_pandas_bundle_metadata,
 )
 from pycloud_parallel.data.ref import normalize_object_format
 
@@ -22,10 +21,10 @@ def write_dataframe_bundle_file(path: Path, frame: Any) -> None:
     parquet_path = Path(parquet_name)
     try:
         dataframe_bundle_parquet_frame(frame).to_parquet(parquet_path, index=False)
-        meta = serialize_dataframe_bundle(frame)
         with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.write(parquet_path, arcname="data.parquet")
-            zf.writestr("meta.json", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            with zf.open("meta.json", "w") as raw, io.TextIOWrapper(raw, encoding="utf-8") as out:
+                write_pandas_bundle_metadata(out, frame)
     finally:
         parquet_path.unlink(missing_ok=True)
 
@@ -38,10 +37,10 @@ def write_series_bundle_file(path: Path, series: Any) -> None:
     parquet_path = Path(parquet_name)
     try:
         series.to_frame("__pycloud_series_value__").to_parquet(parquet_path, index=False)
-        meta = serialize_series_bundle(series)
         with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
             zf.write(parquet_path, arcname="data.parquet")
-            zf.writestr("meta.json", json.dumps(meta, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            with zf.open("meta.json", "w") as raw, io.TextIOWrapper(raw, encoding="utf-8") as out:
+                write_pandas_bundle_metadata(out, series)
     finally:
         parquet_path.unlink(missing_ok=True)
 

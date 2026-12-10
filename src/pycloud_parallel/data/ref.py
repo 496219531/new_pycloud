@@ -105,7 +105,7 @@ def _infer_logical_type(*, logical_type: str, fmt: str, materialize_as: str) -> 
         return "series"
     if normalized_format == "npy":
         return "ndarray"
-    if normalized_format == "json":
+    if normalized_format in {"json", "resultbundle"}:
         return "json"
     if normalized_format in {"txt", "text", "log", "md", "sql"}:
         return "text"

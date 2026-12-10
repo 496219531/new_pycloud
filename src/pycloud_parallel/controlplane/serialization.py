@@ -882,6 +882,45 @@ def _deserialize_pandas_index(spec: Any):
     )
 
 
+def write_pandas_bundle_metadata(out, value) -> None:
+    """Write the v1 axis metadata a label at a time, including for a MultiIndex."""
+    import pandas as pd
+
+    def dump(item):
+        json.dump(item, out, ensure_ascii=False, separators=(",", ":"))
+
+    def axis(index):
+        if isinstance(index, pd.RangeIndex):
+            dump(_serialize_pandas_index(index, path="index"))
+            return
+        multi = isinstance(index, pd.MultiIndex)
+        out.write('{"kind":"multi","values":[' if multi else '{"kind":"index","values":[')
+        for i, label in enumerate(index):
+            if i:
+                out.write(",")
+            if multi:
+                dump([_serialize_pandas_label(part, path="index") for part in label])
+            else:
+                dump(_serialize_pandas_label(label, path="index"))
+        if multi:
+            out.write('],"names":')
+            dump([_serialize_pandas_label(name, path="index.name") for name in index.names])
+        else:
+            out.write('],"name":')
+            dump(_serialize_pandas_label(index.name, path="index.name"))
+        out.write("}")
+
+    out.write('{"version":1,"index":')
+    axis(value.index)
+    if isinstance(value, pd.DataFrame):
+        out.write(',"columns":')
+        axis(value.columns)
+    else:
+        out.write(',"name":')
+        dump(serialize_arrow_compatible(value.name))
+    out.write("}")
+
+
 def serialize_dataframe_bundle(frame: Any) -> dict[str, Any]:
     import pandas as pd
 

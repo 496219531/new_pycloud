@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import socket
 from enum import Enum
 from typing import Any, Iterator, Tuple
 from urllib.error import URLError
@@ -257,6 +258,10 @@ def _iter_error_chain(error_or_message: Any) -> Iterator[Any]:
     yield str(error_or_message or "")
 
 
+def is_transport_timeout(error: BaseException) -> bool:
+    return any(isinstance(cause, (TimeoutError, socket.timeout)) for cause in _iter_error_chain(error))
+
+
 def _is_transient_network_error(error_or_message: Any, text: str) -> bool:
     if _has_marker(text, _TRANSIENT_NETWORK_MARKERS):
         return True
@@ -279,4 +284,5 @@ __all__ = [
     "is_dependency_runtime_error",
     "is_retryable_compensation_failure",
     "is_terminal_heartbeat_error",
+    "is_transport_timeout",
 ]

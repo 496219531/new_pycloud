@@ -826,6 +826,7 @@ def test_discovery_client_fetches_large_dataframe_result(tmp_path, monkeypatch, 
     monkeypatch.setenv("PYCLOUD_INLINE_RESULT_THRESHOLD_BYTES", "1024")
     config_mod.reload_config()
     request.addfinalizer(config_mod.reload_config)
+    request.addfinalizer(monkeypatch.undo)  # Restore the environment before reloading limits.
 
     controlplane = build_controlplane_server("127.0.0.1:0")
     controlplane.start()

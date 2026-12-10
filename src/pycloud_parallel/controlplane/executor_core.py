@@ -52,6 +52,7 @@ def submit_callable_to_worker(executor: ProcessPoolExecutor, args: Dict[str, Any
         dict(args.get("invoke_context") or {}),
         args.get("stream_queue", None),
         str(args.get("source_kind", "artifact") or "artifact"),
+        tuple(args.get("result_limits") or ()),
     )
 
 
@@ -195,6 +196,7 @@ class ExecutorCore:
         self._pool_workers: Dict[str, int] = {}
         self._task_executor: Optional[ProcessPoolExecutor] = None
         self._inflight: Dict[object, Dict[str, Any]] = {}
+        self._timed_out_service_calls: Dict[object, tuple[str, ProcessPoolExecutor]] = {}
         self._completed_futures: "queue.Queue[object]" = queue.Queue()
         self._stream_state: Dict[object, Dict[str, Any]] = {}
 
@@ -368,6 +370,7 @@ class ExecutorCore:
                 }
             )
             emitted += 1
+            meta["last_item_at"] = time.monotonic()
         meta["stream_emitted"] = emitted
 
     def _emit_executor_workers(self, *, scope: str, key: str, executor: Optional[ProcessPoolExecutor]) -> None:
@@ -822,6 +825,7 @@ class ExecutorCore:
                 future = self._completed_futures.get_nowait()
             except queue.Empty:
                 break
+            self._timed_out_service_calls.pop(future, None)
             meta = self._inflight.pop(future, None)
             if meta is None:
                 continue
@@ -928,7 +932,7 @@ class ExecutorCore:
         for future, meta in list(self._inflight.items()):
             if str(meta.get("kind", "") or "") != "service":
                 continue
-            start_at = float(meta.get("start_at", now) or now)
+            start_at = float(meta.get("last_item_at", meta.get("start_at", now)) or now)
             timeout_sec = float(meta.get("timeout_sec", 60.0) or 60.0)
             if now - start_at > timeout_sec:
                 timed_out.append((future, meta))
@@ -938,18 +942,24 @@ class ExecutorCore:
                 self._stream_state.pop(future, None)
                 self._cleanup_stream_state(meta)
             service_id = str(meta.get("service_id", "") or "")
-            if service_id:
-                executor = self._service_executors.pop(service_id, None)
-                if executor is not None:
-                    self._shutdown_executor(executor, wait=False)
-            else:
-                try:
-                    future.cancel()
-                except Exception:
-                    pass
+            executor = self._service_executors.get(service_id)
+            if not future.cancel() and executor is not None:
+                self._timed_out_service_calls[future] = (service_id, executor)
             self._emit_response(
                 str(meta.get("request_id", "") or ""),
                 ok=False,
                 timeout=True,
                 error="invoke timeout",
             )
+
+        if self._timed_out_service_calls:
+            busy = {meta.get("service_id") for meta in self._inflight.values() if meta.get("kind") == "service"}
+            for future, (service_id, executor) in list(self._timed_out_service_calls.items()):
+                if self._service_executors.get(service_id) is not executor:
+                    self._timed_out_service_calls.pop(future)
+                    continue
+                if service_id in busy:
+                    continue
+                self._timed_out_service_calls.pop(future)
+                del self._service_executors[service_id]
+                self._shutdown_executor(executor, wait=False)

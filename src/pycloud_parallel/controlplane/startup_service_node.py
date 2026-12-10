@@ -6,11 +6,14 @@ import asyncio
 import contextlib
 import json
 from types import SimpleNamespace
+from pathlib import Path
 from typing import Any
-from urllib.parse import unquote
 
 from pycloud_parallel.controlplane.http_gateway import StreamingHttpResponse
 from pycloud_parallel.controlplane.nodecontrol_state import NodeControlState
+from pycloud_parallel.controlplane.node.results import _normalize_result_value
+from pycloud_parallel.controlplane.node.models import StoredResultArtifact
+from pycloud_parallel.controlplane.payload_transport import estimate_payload_inline_size
 from pycloud_parallel.controlplane.node_runtime_base import NodeRuntimeBase
 from pycloud_parallel.execution.call_proxy import _CallProxy
 from pycloud_parallel.controlplane.client_transport import _restore_stream_transport_carrier
@@ -495,22 +498,30 @@ class StartupServiceNode(NodeControlState):
     ) -> str:
         return self.update_globals(values, service_id=service_id, service_name=service_name)
 
+    def _invoke_mounted_startup_service(self, service_id, *args, **kwargs):
+        response = super()._invoke_mounted_startup_service(service_id, *args, **kwargs)
+        if not isinstance(response, tuple):
+            return response
+        status, body = response
+        if status != 200 or not isinstance(body, dict) or "data" not in body:
+            return response
+        value = body["data"]
+        mount = self._mounted_service(service_id)
+        limits = self._worker_result_limits(mount.policy_id)
+        if not isinstance(value, Path) and estimate_payload_inline_size(value) <= limits[0]:
+            return response
+        artifact = _normalize_result_value(value, object_dir=str(self.object_dir), result_limits=limits)
+        if isinstance(artifact, StoredResultArtifact):
+            with self._lock:
+                self.data_store.register_stored_result(artifact)
+            return status, {**body, "data": self.data_store.result_ref_from_stored_artifact(artifact)}
+        return response
+
     def _extra_get_mounted_startup_service(self, service_id: str, path_parts: list[str], query: dict[str, list[str]]):
         handled = NodeRuntimeBase._extra_get_mounted_startup_service(self, service_id, path_parts, query)
         if handled is not None:
             return handled
-        if len(path_parts) == 2 and path_parts[0] == "objects":
-            object_id = unquote(str(path_parts[1] or ""))
-            artifact = self.get_object_artifact(object_id)
-            if getattr(artifact, "storage_backend", "file") == "segment":
-                with open(artifact.segment_path, "rb") as fp:
-                    fp.seek(max(0, int(getattr(artifact, "segment_offset", 0) or 0)))
-                    body = fp.read(max(0, int(getattr(artifact, "segment_length", artifact.size_bytes) or artifact.size_bytes)))
-            else:
-                with open(artifact.path, "rb") as fp:
-                    body = fp.read()
-            return 200, body, "application/octet-stream"
-        return None
+        return self._service_extra_get_http(service_id, path_parts, query)
 
     def close(self) -> None:
         self._close_infocenter_registration_first()

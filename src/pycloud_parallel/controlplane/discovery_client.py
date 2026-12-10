@@ -12,6 +12,7 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+from pycloud_parallel.controlplane.result_download import write_download
 from pycloud_parallel.controlplane.effective_policy import EffectivePolicy
 from .client_transport import (
     DiscoveryCallError,
@@ -19,7 +20,7 @@ from .client_transport import (
     _iter_route_http_stream,
     _is_route_failure,
     _list_route_methods_http,
-    _materialize_downloaded_result,
+    _materialize_temporary_result,
     _serialize_route,
 )
 from pycloud_parallel.data.ref import maybe_data_ref, with_data_ref_locator
@@ -191,24 +192,17 @@ class DiscoveryServiceClient:
         if ref is None:
             raise ValueError("service result is inline data; no download needed")
         self._touch_data_ref(ref)
-        data_ref = maybe_data_ref(ref)
-        if data_ref is not None:
-            http_base_url = self._service_http_base_url_for_ref(data_ref)
-            if http_base_url:
-                try:
-                    return self._download_service_http_ref_to_file(
-                        data_ref,
-                        http_base_url=http_base_url,
-                        target_path=target_path,
-                    )
-                finally:
-                    self._release_data_ref_if_consumed(ref)
+        path = self._download_ref(ref, target_path=target_path)
+        self._release_data_ref_if_consumed(ref)
+        return path
+
+    def _download_ref(self, ref, *, target_path: str) -> Path:
+        http_base_url = self._service_http_base_url_for_ref(ref)
+        if http_base_url:
+            return self._download_service_http_ref_to_file(ref, http_base_url=http_base_url, target_path=target_path)
         resolved = resolve_data_ref(ref, target=self.infocenter_target, timeout_sec=self.timeout_sec)
-        try:
-            with client_mod.NodeControlClient(resolved.control_addr, timeout_sec=self.timeout_sec) as client:
-                return client.download_result_to_file(ref, target_path=target_path)
-        finally:
-            self._release_data_ref_if_consumed(ref)
+        with client_mod.NodeControlClient(resolved.control_addr, timeout_sec=self.timeout_sec) as client:
+            return client.download_result_to_file(ref, target_path=target_path)
 
     def fetch_result_data(self, response_or_data: object, *, target_path: str = ""):
         ref = client_mod._extract_result_ref(response_or_data)
@@ -216,40 +210,25 @@ class DiscoveryServiceClient:
             if isinstance(response_or_data, dict) and "data" in response_or_data:
                 return response_or_data["data"]
             return response_or_data
+        if target_path:
+            return self.download_result_to_file(response_or_data, target_path=target_path)
         self._touch_data_ref(ref)
-        data_ref = maybe_data_ref(ref)
-        if data_ref is not None:
-            http_base_url = self._service_http_base_url_for_ref(data_ref)
-            if http_base_url:
-                try:
-                    if target_path:
-                        return self._download_service_http_ref_to_file(
-                            data_ref,
-                            http_base_url=http_base_url,
-                            target_path=target_path,
-                        )
-                    suffix = Path(f"result{('.' + data_ref.format) if data_ref.format else ''}")
-                    tmp = tempfile.NamedTemporaryFile(prefix="pycloud-result-", suffix=suffix.suffix, delete=False)
-                    tmp_path = Path(tmp.name)
-                    tmp.close()
-                    try:
-                        self._download_service_http_ref_to_file(
-                            data_ref,
-                            http_base_url=http_base_url,
-                            target_path=str(tmp_path),
-                        )
-                        return _materialize_downloaded_result(tmp_path, result_ref=data_ref)
-                    except Exception:
-                        tmp_path.unlink(missing_ok=True)
-                        raise
-                finally:
-                    self._release_data_ref_if_consumed(ref)
-        resolved = resolve_data_ref(ref, target=self.infocenter_target, timeout_sec=self.timeout_sec)
-        try:
+        http_base_url = self._service_http_base_url_for_ref(ref)
+        if http_base_url:
+            with tempfile.NamedTemporaryFile(prefix="pycloud-result-", suffix=f".{ref.format}", delete=False) as tmp:
+                path = Path(tmp.name)
+            try:
+                self._download_service_http_ref_to_file(ref, http_base_url=http_base_url, target_path=str(path))
+                result = _materialize_temporary_result(path, result_ref=ref)
+            except BaseException:
+                path.unlink(missing_ok=True)
+                raise
+        else:
+            resolved = resolve_data_ref(ref, target=self.infocenter_target, timeout_sec=self.timeout_sec)
             with client_mod.NodeControlClient(resolved.control_addr, timeout_sec=self.timeout_sec) as client:
-                return client.fetch_result_ref_data(ref, target_path=target_path)
-        finally:
-            self._release_data_ref_if_consumed(ref)
+                result = client.fetch_result_ref_data(ref)
+        self._release_data_ref_if_consumed(ref)
+        return result
 
     def list_methods(
         self,
@@ -516,7 +495,7 @@ class DiscoveryServiceClient:
         path = Path(target_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         with urlopen(req, timeout=max(2.0, self.timeout_sec + 1.0)) as resp:
-            path.write_bytes(resp.read())
+            write_download(resp, path, object_id=object_id, size_bytes=data_ref.size_bytes)
         return path
 
     def _touch_data_ref(self, ref: object) -> None:

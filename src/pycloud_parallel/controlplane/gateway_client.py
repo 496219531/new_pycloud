@@ -327,13 +327,9 @@ class GatewayServiceClient:
         if ref is None:
             raise ValueError("service result is inline data; no download needed")
         self._touch_data_ref(ref)
-        try:
-            return DataPlaneClient(self.target, timeout_sec=self.timeout_sec).download_ref_to_file(
-                ref,
-                target_path=target_path,
-            )
-        finally:
-            self._release_data_ref_if_consumed(ref)
+        result = DataPlaneClient(self.target, timeout_sec=self.timeout_sec).download_ref_to_file(ref, target_path=target_path)
+        self._release_data_ref_if_consumed(ref)
+        return result
 
     def fetch_result_data(self, response_or_data: object, *, target_path: str = ""):
         ref = client_mod._extract_result_ref(response_or_data)
@@ -342,13 +338,9 @@ class GatewayServiceClient:
                 return response_or_data["data"]
             return response_or_data
         self._touch_data_ref(ref)
-        try:
-            return DataPlaneClient(self.target, timeout_sec=self.timeout_sec).fetch_ref_data(
-                ref,
-                target_path=target_path,
-            )
-        finally:
-            self._release_data_ref_if_consumed(ref)
+        result = DataPlaneClient(self.target, timeout_sec=self.timeout_sec).fetch_ref_data(ref, target_path=target_path)
+        self._release_data_ref_if_consumed(ref)
+        return result
 
     def _attach_controlplane_locator(self, response: Dict[str, object]) -> Dict[str, object]:
         if not isinstance(response, dict) or "data" not in response:

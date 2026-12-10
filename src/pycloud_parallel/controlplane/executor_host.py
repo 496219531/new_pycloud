@@ -320,25 +320,23 @@ class ExecutorHostClient:
         if self._closed and action != "shutdown":
             raise RuntimeError("executor host is closed")
         request_payload = dict(payload or {})
-        deadline = time.monotonic() + max(0.1, float(timeout_sec))
-        request_id = self._send_request(action, payload=request_payload, timeout_sec=timeout_sec)
+        request_id, deadline = self._send_request(action, payload=request_payload, timeout_sec=timeout_sec)
         return self._wait_response(request_id, action=action, timeout_sec=max(0.0, deadline - time.monotonic()), payload=request_payload)
 
-    def _send_request(self, action: str, *, payload: Optional[Dict[str, Any]] = None, timeout_sec: float = 10.0) -> str:
+    def _send_request(self, action: str, *, payload: Optional[Dict[str, Any]] = None, timeout_sec: float = 10.0) -> tuple[str, float]:
         if self._closed and action != "shutdown":
             raise RuntimeError("executor host is closed")
         with self._cv:
             self._seq += 1
             request_id = f"req-{self._seq}"
-        deadline = time.monotonic() + max(0.0, timeout_sec)
         message = pickle.dumps({"request_id": request_id, "action": action, "payload": dict(payload or {})}, protocol=pickle.HIGHEST_PROTOCOL)
-        if time.monotonic() >= deadline:
-            raise TimeoutError(f"executor host send deadline expired: {action}")
+        # The transport budget starts once the request is ready to send.
+        deadline = time.monotonic() + max(0.0, timeout_sec)
         try:
             self._request_q.put(message, timeout=max(0.0, deadline - time.monotonic()))
         except queue.Full as exc:
             raise TimeoutError(f"executor host send queue timed out: {action}") from exc
-        return request_id
+        return request_id, deadline
 
     def _wait_response(self, request_id: str, *, action: str, timeout_sec: float, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         deadline = time.monotonic() + max(0.0, float(timeout_sec))
@@ -522,14 +520,15 @@ class ExecutorHostClient:
         )
 
     def call_service_stream(self, *, service_id: str, timeout_sec: float, execute_spec: Dict[str, Any]):
-        deadline = time.monotonic() + max(1.0, float(timeout_sec) + 2.0)
-        request_id = self._send_request(
+        idle_timeout = max(1.0, float(timeout_sec) + 2.0)
+        request_id, first_deadline = self._send_request(
             "call_service_stream",
             payload={"service_id": service_id, "timeout_sec": float(timeout_sec), **dict(execute_spec)},
-            timeout_sec=max(0.0, deadline - time.monotonic()),
+            timeout_sec=idle_timeout,
         )
 
         def _iter():
+            deadline = first_deadline
             completed = False
             try:
                 while True:
@@ -555,6 +554,7 @@ class ExecutorHostClient:
                             item = None
                             response = self._responses.pop(request_id, None)
                     if item is not None:
+                        deadline = time.monotonic() + idle_timeout
                         yield item
                         continue
                     if response is None:

@@ -69,6 +69,7 @@ def test_native_task_pool_end_to_end(tmp_path):
         blob = (
             b"def run(value=0, sleep_ms=0, **_kwargs):\n"
             b"    import time\n"
+            b"    if _kwargs.get('large'): return {'text': 'x' * (5 * 1024 * 1024)}\n"
             b"    sleep_ms = int(sleep_ms)\n"
             b"    if sleep_ms > 0:\n"
             b"        time.sleep(sleep_ms / 1000.0)\n"
@@ -79,6 +80,7 @@ def test_native_task_pool_end_to_end(tmp_path):
         with TaskPool._from_infocenter(
             infocenter_target=infocenter.base_url,
             job_id="job-pool-e2e",
+            policy_id="default_safe",
             source=blob,
             runtime="py3",
             entry_module="task_pool_demo",
@@ -97,6 +99,12 @@ def test_native_task_pool_end_to_end(tmp_path):
             results = pool.wait_for_data(expected_count=3, timeout_sec=10.0)
             assert sorted(item["square"] for item in results) == [4, 9, 16]
 
+            pool.submit_payloads([{"large": True}])
+            raw, = pool.wait_for_results(expected_count=1, timeout_sec=10.0)
+            assert raw.ByteSize() < 2048
+            with NodeControlClient(node_target) as client:
+                assert len(client.fetch_result_data(raw)["text"]) == 5 * 1024 * 1024
+
             cancel_resp = pool.cancel_job(job_id="job-pool-e2e", reason="post-finish-cancel")
             assert cancel_resp.already_done >= 0
     finally:
@@ -105,7 +113,14 @@ def test_native_task_pool_end_to_end(tmp_path):
         infocenter.stop()
 
 
-def test_job_queue_uses_native_task_pool_end_to_end(tmp_path):
+def test_job_queue_uses_native_task_pool_end_to_end(tmp_path, monkeypatch, request):
+    from pycloud_parallel.controlplane import config
+    import pandas as pd
+
+    monkeypatch.setenv("PYCLOUD_INLINE_RESULT_THRESHOLD_BYTES", "32768")
+    config.reload_config()
+    request.addfinalizer(config.reload_config)
+    request.addfinalizer(monkeypatch.undo)  # Restore the environment before reloading limits.
     infocenter = build_infocenter_server("127.0.0.1:0")
     infocenter.start()
     gateway = build_gateway_server("127.0.0.1:0", infocenter_addr=infocenter.base_url)
@@ -166,6 +181,27 @@ def test_job_queue_uses_native_task_pool_end_to_end(tmp_path):
             assert final["status"] == "SUCCEEDED"
             assert len(final["results"]) == 3
             assert final["final_result"] == {"count": 3}
+
+            table_job = client.submit(
+                source=(
+                    b"import pandas as pd\n"
+                    b"def run(**kwargs): return {'data': pd.DataFrame({'nav': range(50000)})}\n"
+                    b"def task_generator(**kwargs): return [{}]\n"
+                    b"def finalize(state, **kwargs): return state['results'][0]['result']\n"
+                ),
+                entry_module="table_result_job",
+            )["job"]["job_id"]
+            raw = client.wait_for_terminal(table_job, timeout_sec=30, materialize_results=False)["job"]
+            assert raw["status"] == "SUCCEEDED", raw["error"]
+            assert raw["result_count"] == 1 and raw["results"] == []
+            assert raw["result_chunks"] and raw["final_result_ref"]
+            assert raw["final_result"] is None
+            restored = client.get_job_status(table_job, include_details=True)["job"]
+            expected = pd.DataFrame({"nav": range(50000)})
+            pd.testing.assert_frame_equal(restored["results"][0]["result"]["data"], expected)
+            pd.testing.assert_frame_equal(restored["final_result"]["data"], expected)
+            raw_file = client.fetch_job_result(raw["final_result_ref"], target_path=str(tmp_path / "final.bundle"))
+            assert raw_file.stat().st_size == raw["final_result_ref"].size_bytes
         finally:
             client.close()
     finally:
@@ -174,3 +210,36 @@ def test_job_queue_uses_native_task_pool_end_to_end(tmp_path):
         job_orchestrator.stop()
         gateway.stop()
         infocenter.stop()
+
+
+def test_local_job_queue_reads_spilled_default_result(tmp_path, monkeypatch, request):
+    from pycloud_parallel.controlplane import config
+    import pandas as pd
+
+    monkeypatch.setenv("PYCLOUD_LOCAL_IPC_DIR", str(tmp_path / "ipc"))
+    monkeypatch.setenv("PYCLOUD_HOME", str(tmp_path / "home"))
+    monkeypatch.setenv("PYCLOUD_INLINE_RESULT_THRESHOLD_BYTES", "32768")
+    config.reload_config()
+    request.addfinalizer(config.reload_config)
+    request.addfinalizer(monkeypatch.undo)  # Restore the environment before reloading limits.
+    orchestrator = build_job_orchestrator_server("127.0.0.1:0", infocenter_addr="local", node_id="local-file-test")
+    orchestrator.start()
+    try:
+        with JobQueue.connect("local", timeout_sec=10) as client:
+            submission = client.submit(
+                source=(b"import pandas as pd\n"
+                        b"def task_generator(**kwargs): return [{}]\n"
+                        b"def run(**kwargs): return {'table': pd.DataFrame({'x': range(10000)})}\n"),
+                entry_module="nested_local",
+            )
+            job_id = submission["job"]["job_id"]
+            raw = client.wait_for_terminal(job_id, timeout_sec=30, materialize_results=False)["job"]
+            assert raw["status"] == "SUCCEEDED", raw["error"]
+            assert raw["final_result_from_rows"] and raw["result_chunks"]
+            restored = client.get_job_status(job_id, include_details=True)["job"]
+            pd.testing.assert_frame_equal(restored["final_result"]["results"][0]["result"]["table"],
+                                          pd.DataFrame({"x": range(10000)}))
+            path = client.fetch_job_result(raw["result_chunks"][0], target_path=str(tmp_path / "download"))
+            assert path.stat().st_size == raw["result_chunks"][0].size_bytes
+    finally:
+        orchestrator.stop()

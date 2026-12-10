@@ -302,6 +302,17 @@ def _is_bundle_format(fmt: str, *, expected: str) -> bool:
     return str(fmt or "").strip().lower() == expected
 
 
+def _materialize_temporary_result(path: Path, *, result_ref: object):
+    try:
+        result = _materialize_downloaded_result(path, result_ref=result_ref)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    if result is not path:
+        path.unlink(missing_ok=True)
+    return result
+
+
 def _materialize_downloaded_result(path: Path, *, result_ref: object):
     data_ref = maybe_data_ref(result_ref)
     if data_ref is None:
@@ -330,8 +341,16 @@ def _materialize_downloaded_result(path: Path, *, result_ref: object):
         return path.read_bytes()
     if materialized == "text":
         return path.read_text(encoding="utf-8")
+    if materialized == "json" and normalized_format == "resultbundle":
+        from pycloud_parallel.controlplane.result_container import load_result_bundle
+        return load_result_bundle(path)
     if materialized == "json":
-        return json.loads(path.read_text(encoding="utf-8"))
+        with path.open(encoding="utf-8") as src:
+            return convert_dict_to_arrow(json.load(src))
+    return _read_tabular_result(path, normalized_format, materialized)
+
+
+def _read_tabular_result(path: Path, fmt: str, materialized: str):
     if materialized == "ndarray":
         import numpy as np
 
@@ -339,7 +358,7 @@ def _materialize_downloaded_result(path: Path, *, result_ref: object):
     if materialized == "dataframe":
         import pandas as pd
 
-        if _is_bundle_format(data_ref.format, expected="dfbundle"):
+        if _is_bundle_format(fmt, expected="dfbundle"):
             import zipfile
 
             with zipfile.ZipFile(path) as zf:
@@ -353,7 +372,7 @@ def _materialize_downloaded_result(path: Path, *, result_ref: object):
     if materialized == "series":
         import pandas as pd
 
-        if _is_bundle_format(data_ref.format, expected="seriesbundle"):
+        if _is_bundle_format(fmt, expected="seriesbundle"):
             import zipfile
 
             with zipfile.ZipFile(path) as zf:
@@ -369,7 +388,7 @@ def _materialize_downloaded_result(path: Path, *, result_ref: object):
         if len(frame.columns) != 1:
             raise ValueError("series parquet must contain exactly one column")
         return frame.iloc[:, 0]
-    raise ValueError(f"unsupported result materialize_as: {data_ref.materialize_as!r}")
+    raise ValueError(f"unsupported result materialize_as: {materialized!r}")
 
 
 def _inject_result_ref_control_addr(value: object, *, control_addr: str) -> object:

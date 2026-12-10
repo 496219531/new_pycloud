@@ -1114,3 +1114,110 @@ def test_executor_host_recycles_service_executor_after_timeout(tmp_path):
     finally:
         host.close()
         state.close()
+
+
+def test_service_timeout_preserves_other_active_call(monkeypatch):
+    from concurrent.futures import Future
+    from unittest.mock import Mock
+
+    responses = []
+    core = ExecutorCore(task_worker_capacity=1, emit_response=responses.append, emit_event=lambda _: None)
+    executor = Mock()
+    shutdown = Mock()
+    monkeypatch.setattr(core, "_shutdown_executor", shutdown)
+    core._service_executors["s"] = executor
+    expired, live = Future(), Future()
+    expired.set_running_or_notify_cancel()
+    live.set_running_or_notify_cancel()
+    for future, request, seconds in [(expired, "expired", 1), (live, "live", 60)]:
+        core._track_inflight(future, dict(kind="service", request_id=request, service_id="s", start_at=10, timeout_sec=seconds))
+    core._expire_service_timeouts(now=12)
+    assert [r["request_id"] for r in responses] == ["expired"]
+    assert responses[0]["timeout"]
+    shutdown.assert_not_called()
+    assert live in core._inflight
+    # Once the other call finishes, the hung worker can be reclaimed safely.
+    core._inflight.pop(live)
+    core._expire_service_timeouts(now=13)
+    shutdown.assert_called_once_with(executor, wait=False)
+
+
+def test_stream_items_extend_idle_deadline(monkeypatch):
+    from concurrent.futures import Future
+    from queue import Queue
+
+    core = ExecutorCore(task_worker_capacity=1, emit_response=lambda _: None, emit_event=lambda _: None)
+    future = Future()
+    stream = Queue()
+    meta = dict(kind="service", service_id="svc", request_id="r", start_at=10, timeout_sec=2,
+                streaming=True, stream_queue=stream)
+    core._track_inflight(future, meta)
+    for timestamp in (11, 12, 13):
+        monkeypatch.setattr(executor_core_mod.time, "monotonic", lambda: timestamp)
+        stream.put({"kind": "item", "result": 42})
+        core.poll_once()
+    assert future in core._inflight
+    core._expire_service_timeouts(now=16)
+    assert future not in core._inflight
+
+
+def test_executor_host_timeout_keeps_concurrent_call_alive(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    state, artifact = _seed_artifact(
+        tmp_path,
+        blob=(
+            b"import time\n"
+            b"from pathlib import Path\n"
+            b"def run(value, delay, marker='', **kwargs):\n"
+            b"    if marker: Path(marker).touch()\n"
+            b"    time.sleep(delay)\n"
+            b"    return {'value': value}\n"
+        ),
+        entry_module="executor_host_concurrent_timeout",
+    )
+    host = ExecutorHostClient()
+    marker = tmp_path / "healthy-call-started"
+
+    def invoke(payload, timeout):
+        spec = _build_execute_spec(artifact, object_dir=state.object_dir, method_name="run", payload=payload)
+        return host.call_service(service_id="concurrent", timeout_sec=timeout, execute_spec=spec)
+
+    try:
+        host.create_service(service_id="concurrent", worker_count=2)
+        with ThreadPoolExecutor(max_workers=1) as calls:
+            healthy = calls.submit(invoke, {"value": 42, "delay": 1.2, "marker": str(marker)}, 8)
+            deadline = time.monotonic() + 5
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.01)
+            assert marker.exists()
+            assert invoke({"value": 0, "delay": 3}, 0.2)["timeout"]
+            response = healthy.result(timeout=8)
+            assert response["status_text"] == "SUCCEEDED", response
+            assert response["result"] == {"value": 42}
+    finally:
+        host.close()
+        state.close()
+
+
+def test_slow_host_encoding_does_not_exhaust_send_budget(monkeypatch):
+    import queue
+    from types import SimpleNamespace
+    from pycloud_parallel.controlplane import executor_host
+
+    clock = [10.0]
+    def encode(*args, **kwargs):
+        clock[0] += 5
+        return b"encoded"
+
+    monkeypatch.setattr(executor_host, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    monkeypatch.setattr(executor_host, "pickle", SimpleNamespace(dumps=encode, HIGHEST_PROTOCOL=5))
+    host = ExecutorHostClient.__new__(ExecutorHostClient)
+    host._closed = False
+    host._seq = 0
+    host._cv = threading.Condition()
+    host._request_q = queue.Queue()
+    request_id, deadline = host._send_request("test", timeout_sec=1)
+    assert request_id == "req-1"
+    assert deadline == 16.0
+    assert host._request_q.get_nowait() == b"encoded"

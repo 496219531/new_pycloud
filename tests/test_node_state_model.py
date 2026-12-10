@@ -2160,7 +2160,7 @@ def test_normalize_user_return_pickle_struct_lane_spills_by_struct_limit(tmp_pat
     assert isinstance(result, StoredResultArtifact)
 
 
-def test_normalize_user_return_large_plain_value_raises_instead_of_silent_none(tmp_path, monkeypatch):
+def test_normalize_user_return_dictionary_spills_after_inline_limit(tmp_path, monkeypatch):
     import pycloud_parallel.controlplane.node.results as results_mod
 
     monkeypatch.setattr(
@@ -2169,12 +2169,12 @@ def test_normalize_user_return_large_plain_value_raises_instead_of_silent_none(t
         lambda *args, **kwargs: (_ for _ in ()).throw(ValueError("inline result too large")),
     )
 
-    with pytest.raises(LargeResultError, match="exceeds inline limit"):
-        _normalize_user_return(
-            {"value": "x" * 1024},
-            object_dir=str(tmp_path),
-            serialization_mode="legacy_v1",
-        )
+    status, artifact, _, _ = _normalize_user_return(
+        {"value": "x" * 1024}, object_dir=str(tmp_path), serialization_mode="legacy_v1",
+    )
+    assert status == "SUCCEEDED"
+    assert isinstance(artifact, StoredResultArtifact)
+    assert artifact.format == "json"
 
 
 def test_normalize_user_return_rejects_result_object_over_hard_limit(tmp_path, monkeypatch):

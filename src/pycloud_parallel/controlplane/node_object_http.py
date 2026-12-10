@@ -18,6 +18,7 @@ from urllib.error import HTTPError
 from urllib.parse import quote, unquote, urlparse
 from urllib.request import Request, urlopen
 
+from pycloud_parallel.controlplane.result_download import write_download
 from pycloud_parallel.controlplane.http_client import target_to_base_url
 from pycloud_parallel.controlplane.bounded_http_server import (
     BoundedThreadPoolHTTPServer,
@@ -586,19 +587,14 @@ class HttpNodeObjectClient:
         except HTTPError as exc:
             raise RuntimeError(self._error_message(exc)) from exc
 
-    def download_object_to_file(self, *, object_id: str, target_path: str) -> Path:
+    def download_object_to_file(self, *, object_id: str, target_path: str, expected_size: int = 0) -> Path:
         path = Path(target_path)
         path.parent.mkdir(parents=True, exist_ok=True)
         url = f"{self.base_url}/objects/{quote(str(object_id or '').strip(), safe='')}/download"
         req = Request(url, method="GET")
         try:
             with urlopen(req, timeout=self.timeout_sec) as resp:
-                with open(path, "wb") as fp:
-                    while True:
-                        chunk = resp.read(max(1, int(OBJECT_CHUNK_SIZE_BYTES)))
-                        if not chunk:
-                            break
-                        fp.write(chunk)
+                write_download(resp, path, object_id=object_id, size_bytes=expected_size)
         except HTTPError as exc:
             raise RuntimeError(self._error_message(exc)) from exc
         return path

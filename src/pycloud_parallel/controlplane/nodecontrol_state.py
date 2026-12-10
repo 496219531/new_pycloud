@@ -25,6 +25,8 @@ from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 from urllib.parse import unquote
 
+from pycloud_parallel.controlplane.policy_profile import get_policy_profile, get_default_policy_id_for_binding
+from pycloud_parallel.controlplane.config import merge_payload_limits_with_effective_policy
 from pycloud_parallel.controlplane.artifact import (
     _dependency_policy_allows_install,
     _normalize_dependency_policy_mode,
@@ -3991,6 +3993,7 @@ class NodeControlState(NodeRuntimeBase):
         *,
         owner_client_id: str,
         pool_name: str,
+        policy_id: str = "",
         sha256: str,
         runtime: str,
         entry_module: str,
@@ -4007,6 +4010,7 @@ class NodeControlState(NodeRuntimeBase):
         create_request_id: str = "",
         wait_ready: bool = True,
     ) -> TaskPoolState:
+        profile = get_policy_profile(policy_id or get_default_policy_id_for_binding("taskpool_default"))
         if not owner_client_id:
             raise ValueError("owner_client_id is required")
         normalized_managed_global_names = _normalize_managed_global_names(
@@ -4016,6 +4020,7 @@ class NodeControlState(NodeRuntimeBase):
             "task_pool",
             {
                 "owner_client_id": str(owner_client_id or ""),
+                "policy_id": profile.policy_id,
                 "pool_name": str(pool_name or ""),
                 "sha256": str(sha256 or ""),
                 "runtime": str(runtime or ""),
@@ -4055,6 +4060,7 @@ class NodeControlState(NodeRuntimeBase):
 
         if not bool(wait_ready):
             pool = TaskPoolState(
+                policy_id=profile.policy_id,
                 pool_id=pool_id,
                 owner_client_id=owner_client_id,
                 pool_name=str(pool_name or f"task-pool-{pool_id[:8]}"),
@@ -4245,6 +4251,7 @@ class NodeControlState(NodeRuntimeBase):
             raise
         try:
             pool = TaskPoolState(
+                policy_id=profile.policy_id,
                 pool_id=pool_id,
                 owner_client_id=owner_client_id,
                 pool_name=str(pool_name or f"task-pool-{pool_id[:8]}"),
@@ -4347,6 +4354,11 @@ class NodeControlState(NodeRuntimeBase):
                     stage="create_failed",
                 )
             raise
+
+    @staticmethod
+    def _worker_result_limits(policy_id: str) -> tuple:
+        limits = merge_payload_limits_with_effective_policy(get_payload_policy("result").limits, get_policy_profile(policy_id))
+        return limits.inline_result_threshold_bytes, limits.inline_result_hard_limit_bytes
 
     def submit_pool_tasks(
         self,
@@ -4526,6 +4538,7 @@ class NodeControlState(NodeRuntimeBase):
                     managed_globals_scope_dir=pool.managed_globals_scope_dir,
                     managed_globals_digest=pool.managed_globals_digest,
                 )
+                execute_spec["result_limits"] = self._worker_result_limits(pool.policy_id)
                 record.dispatch_build_execute_spec_ms = (time.perf_counter() - build_start) * 1000.0
                 self._executor_host.submit_pool_task(
                     pool_id=pool.pool_id,
@@ -4939,6 +4952,7 @@ class NodeControlState(NodeRuntimeBase):
                     else None
                 ),
             )
+            execute_spec["result_limits"] = self._worker_result_limits(session.policy_id)
             build_end = time.perf_counter()
             build_execute_spec_ms = (build_end - build_start) * 1000.0
             executor_start = build_end
@@ -5261,6 +5275,7 @@ class NodeControlState(NodeRuntimeBase):
                     else None
                 ),
             )
+            execute_spec["result_limits"] = self._worker_result_limits(session.policy_id)
             build_end = time.perf_counter()
         except Exception as exc:
             with self._lock:

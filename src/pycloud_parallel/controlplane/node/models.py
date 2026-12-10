@@ -294,6 +294,7 @@ class TaskPoolState:
     requested_workers: int = 0
     worker_pids: Tuple[int, ...] = ()
     executor_generation: int = 1
+    policy_id: str = "trusted_internal"
 
     def is_running(self) -> bool:
         return str(self.status or "").strip().upper() == "RUNNING"

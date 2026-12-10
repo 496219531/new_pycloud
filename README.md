@@ -30,6 +30,27 @@
 pip install pycloud-parallel
 ```
 
+## 长任务的超时设置
+
+`JobQueue.submit()` 的 `submit_timeout_sec` 控制每次远程子任务提交 RPC，默认 60 秒。`result_timeout_sec` 控制子任务连续没有返回结果的时间，默认 600 秒。首批生成、编码和提交完成后开始等待，收到结果并补发任务后重新计时。直接调用 `TaskPool.imap_unordered()` 时，这两项默认取该调用的 `timeout_sec`。
+
+```python
+response = client.submit(
+    source=my_job_module,
+    job_payload={"fund_list": fund_ids},
+    submit_timeout_sec=90,
+    result_timeout_sec=1800,
+)
+job_id = response["job"]["job_id"]
+terminal = client.wait_for_terminal(job_id, timeout_sec=None)
+```
+
+`wait_for_terminal()` 默认等待 30 秒；传入 `None` 可以一直等到作业结束，单次状态查询仍使用连接的 RPC 超时。调用方等待到期后可用原 `job_id` 再次查询。
+
+无结果超时默认报告失败。对允许重复执行的子任务，可以显式设置 `retry_on_result_timeout=True` 并设置正数 `max_infra_retries`，允许在原任务仍可能运行时重投一次。基础设施故障重试另受 `max_infra_retries` 控制。
+
+`wait_for_results(expected_count=N)` 和 `wait_for_data(expected_count=N)` 收集不足时抛出 `TimeoutError`，已取到的数据可从异常的 `partial_results` 获取。Service 单次调用使用调用级超时，进程池流式调用按相邻输出之间的空闲时间计时。
+
 ## 当前架构
 
 当前默认部署形态：
@@ -128,6 +149,19 @@ TaskPool / Service 两条执行链路的结果返回当前是自动分流的：
 高层 Python API 会自动帮你下载并还原 `DataRef` 指向的大结果。
 
 如果你明确知道结果会很大，建议业务侧主动返回“小摘要 + 对象引用”，不要依赖超大 inline 返回。
+
+JobQueue 的大结果详情也走文件传输。默认的 `get_job_status(..., include_details=True)` 和 `wait_for_terminal()` 会按原有结构还原结果。需要控制客户端内存时，可以只获取引用，然后按需下载各个结果文件。
+
+```python
+job = client.wait_for_terminal(job_id, timeout_sec=None, materialize_results=False)["job"]
+for index, ref in enumerate(job.get("result_chunks", [])):
+    client.fetch_job_result(ref, target_path=f"results-{index}.{ref.format}")
+if job.get("final_result_ref"):
+    final = job["final_result_ref"]
+    client.fetch_job_result(final, target_path=f"final.{final.format}")
+```
+
+`result_chunks` 按接收顺序排列，`job["results"]` 包含最后一批仍然内联的记录。没有自定义聚合逻辑时，`final_result_from_rows` 表示可从这些记录重建默认汇总。含有嵌套表格、数组的溢出结果使用 `resultbundle` 文件；下载为业务对象时由客户端自动还原。调用方指定的文件在长度和可用的 SHA-256 摘要校验通过后发布。
 
 ### GC 约定
 

@@ -86,11 +86,15 @@ class JobOrchestratorModule:
         token: str,
         serialization_mode: str = "",
     ) -> Tuple[int, Dict[str, object]]:
-        if str(serialization_mode or "").strip().lower() != _JOB_ORCH_SUBMIT_TRANSPORT_MODE:
+        from pycloud_parallel.controlplane.local_ipc import is_local_ipc_call
+        from pycloud_parallel.controlplane.serialization import LOCAL_IPC_SERIALIZATION_MODE
+
+        expected_mode = LOCAL_IPC_SERIALIZATION_MODE if is_local_ipc_call() else _JOB_ORCH_SUBMIT_TRANSPORT_MODE
+        if str(serialization_mode or "").strip().lower() != expected_mode:
             return 400, {
                 "ok": False,
                 "error": (
-                    "job submit transport serialization_mode must be structured_v1; "
+                    f"job submit transport serialization_mode must be {expected_mode}; "
                     "use task_serialization_mode for TaskPool execution mode"
                 ),
             }
@@ -275,6 +279,7 @@ class JobOrchestratorServer:
         self._node.update_globals(self._managed_globals(), service_id=self.service_id)
         self.module = self._service_module.business_module(self.service_id)
         self.job_queue = self.module.job_queue
+        self.job_queue.result_object_dir = getattr(self._node, "object_dir", None)
         self._service_module.start(
             controlplane_target=self.infocenter_addr,
             base_url=self.base_url,

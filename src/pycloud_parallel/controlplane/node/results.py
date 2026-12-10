@@ -383,14 +383,17 @@ def _materialize_object_artifact(
 ) -> Any:
     if artifact.storage_backend == "file":
         candidate = Path(artifact.path)
+        if materialize_as == "path":
+            return candidate
+        if artifact.format == "resultbundle" and materialize_as == "json":
+            from pycloud_parallel.controlplane.result_container import load_result_bundle
+            return load_result_bundle(candidate)
         if str(artifact.format or "").strip().lower() in {"structured_v1", "pickle_stable_v1", "pickle_native_v1"}:
             validate_bytes_materialize_size(
                 int(artifact.size_bytes or candidate.stat().st_size),
                 context=f"object {artifact.object_id}",
             )
             return deserialize_by_mode(candidate.read_bytes(), mode=str(artifact.format or "").strip().lower())
-        if materialize_as == "path":
-            return candidate
         if materialize_as == "bytes":
             validate_bytes_materialize_size(
                 int(artifact.size_bytes or candidate.stat().st_size),
@@ -448,13 +451,30 @@ def _materialize_object_artifact(
             return frame.iloc[:, 0]
         raise ObjectResolutionError(f"unsupported materialize_as: {materialize_as!r}")
 
-    blob = _read_object_artifact_bytes(artifact)
-    if materialize_as == "path":
+    if materialize_as == "path" or artifact.format == "resultbundle":
         candidate = _materialized_object_path(root, object_id=artifact.object_id, fmt=artifact.format)
         candidate.parent.mkdir(parents=True, exist_ok=True)
         if not candidate.exists():
-            candidate.write_bytes(blob)
-        return candidate
+            with tempfile.NamedTemporaryFile(dir=candidate.parent, delete=False) as out:
+                tmp = Path(out.name)
+            try:
+                with Path(artifact.segment_path).open("rb") as source, tmp.open("wb") as out:
+                    source.seek(artifact.segment_offset)
+                    remaining = artifact.segment_length
+                    while remaining:
+                        chunk = source.read(min(remaining, FILE_HASH_CHUNK_SIZE_BYTES))
+                        if not chunk:
+                            raise IOError("incomplete result segment")
+                        out.write(chunk)
+                        remaining -= len(chunk)
+                _replace_file_with_retry(tmp, candidate)
+            finally:
+                tmp.unlink(missing_ok=True)
+        if materialize_as == "path":
+            return candidate
+        from pycloud_parallel.controlplane.result_container import load_result_bundle
+        return load_result_bundle(candidate)
+    blob = _read_object_artifact_bytes(artifact)
     return _materialize_object_bytes(blob=blob, fmt=artifact.format, materialize_as=materialize_as)
 
 
@@ -579,15 +599,19 @@ def _commit_result_file(
     root = Path(str(object_dir or "")).resolve()
     root.mkdir(parents=True, exist_ok=True)
     validate_object_size_bytes(size_bytes or source_path.stat().st_size, context="result object")
+    if copy_source:
+        # Copy before hashing so readers never see a partially overwritten digest path.
+        with tempfile.TemporaryDirectory(dir=root) as work:
+            snapshot = Path(work) / source_path.name
+            shutil.copyfile(source_path, snapshot)
+            return _commit_result_file(snapshot, object_dir=object_dir, fmt=fmt, size_bytes=snapshot.stat().st_size,
+                                       materialize_as=materialize_as)
     digest = _sha256_file(source_path)
     object_id = object_id_from_sha256_hex(digest)
     normalized_format = normalize_object_format(fmt, source_name=source_path.name, default="bin")
     final_path = object_storage_path(root, object_id=object_id, fmt=normalized_format)
     final_path.parent.mkdir(parents=True, exist_ok=True)
-    if copy_source:
-        shutil.copyfile(str(source_path), str(final_path))
-    else:
-        _replace_file_with_retry(source_path, final_path)
+    _replace_file_with_retry(source_path, final_path)
     created_at = utc_now()
     _write_object_meta_with_retry(
         root,
@@ -684,26 +708,19 @@ def _store_result_ndarray(array: Any, *, object_dir: str) -> StoredResultArtifac
 
 
 def _store_result_json(value: Any, *, object_dir: str) -> StoredResultArtifact:
-    blob = json.dumps(serialize_arrow_compatible(value), ensure_ascii=False, separators=(",", ":")).encode("utf-8")
-    validate_object_size_bytes(len(blob), context="result object")
-    if len(blob) <= max(0, int(OBJECT_SEGMENT_MAX_BYTES)):
-        return _commit_result_segment(blob, object_dir=object_dir, fmt="json", materialize_as="json")
-    Path(object_dir).resolve().mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(prefix="pycloud-result-", suffix=".json", dir=str(Path(object_dir).resolve()))
-    os.close(fd)
-    tmp_path = Path(tmp_name)
-    try:
-        tmp_path.write_bytes(blob)
-        return _commit_result_file(
-            tmp_path,
-            object_dir=object_dir,
-            fmt="json",
-            size_bytes=tmp_path.stat().st_size,
-            materialize_as="json",
-        )
-    except Exception:
-        tmp_path.unlink(missing_ok=True)
-        raise
+    from pycloud_parallel.controlplane.result_container import write_result_container
+
+    root = Path(object_dir).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=root) as work:
+        path = Path(work) / "result"
+        fmt = write_result_container(value, Path(work), path)
+        size = path.stat().st_size
+        validate_object_size_bytes(size, context="result object")
+        if fmt == "json" and size <= OBJECT_SEGMENT_MAX_BYTES:
+            return _append_file_to_segment(root, object_id=object_id_from_sha256_hex(_sha256_file(path)),
+                                           fmt=fmt, source_path=path, size_bytes=size, materialize_as="json")
+        return _commit_result_file(path, object_dir=str(root), fmt=fmt, size_bytes=size, materialize_as="json")
 
 
 def _normalize_result_value(
@@ -712,10 +729,13 @@ def _normalize_result_value(
     object_dir: str,
     serialization_mode: str = "",
     use_transport_result: Optional[bool] = None,
+    result_limits: tuple = (),
 ) -> Any:
     data_store = _data_store_for_object_dir(object_dir)
     result_policy = get_payload_policy("result")
-    result_inline_threshold = int(result_policy.inline_result_threshold_bytes)
+    result_inline_threshold, result_limit = result_limits or (
+        result_policy.inline_result_threshold_bytes, result_policy.inline_result_hard_limit_bytes
+    )
 
     def _should_skip_inline_attempt(value: Any) -> bool:
         try:
@@ -726,7 +746,6 @@ def _normalize_result_value(
     def _try_inline_result(value: Any) -> tuple[bool, Any]:
         try:
             if bool(use_transport_result):
-                result_limit = result_policy.inline_result_hard_limit_bytes
                 transport = encode_transport_payload_bytes(
                     value,
                     mode=serialization_mode,
@@ -744,11 +763,31 @@ def _normalize_result_value(
                     value,
                     context="task result",
                     mode=serialization_mode,
+                    limit_bytes=result_limit,
                 )
         except ValueError:
             return False, None
         log_payload_flow("inline_result_ready", context="task result", summary=summarize_payload_flow_value(value))
         return True, value
+
+    if isinstance(ret, (str, bytes, bytearray, memoryview)):
+        length = ret.nbytes if isinstance(ret, memoryview) else len(ret)
+        if length > result_inline_threshold or _should_skip_inline_attempt(ret):
+            root = Path(object_dir).resolve()
+            root.mkdir(parents=True, exist_ok=True)
+            with tempfile.TemporaryDirectory(dir=root) as work:
+                path = Path(work) / "result"
+                if isinstance(ret, str):
+                    with path.open("w", encoding="utf-8", newline="") as out:
+                        for start in range(0, length, 65536):
+                            out.write(ret[start:start + 65536])
+                    fmt, kind = "txt", "text"
+                else:
+                    with path.open("wb") as out:
+                        out.write(ret)
+                    fmt, kind = "bin", "bytes"
+                return _commit_result_file(path, object_dir=str(root), fmt=fmt,
+                                           size_bytes=path.stat().st_size, materialize_as=kind)
 
     if isinstance(ret, Path):
         log_payload_flow("result_ref_store", path_type="path", summary=summarize_payload_flow_value(ret))
@@ -795,6 +834,8 @@ def _normalize_result_value(
     is_inline, inline_value = _try_inline_result(ret)
     if is_inline:
         return inline_value
+    if isinstance(ret, (dict, list)):
+        return data_store.store_json(ret)
     raise LargeResultError(
         "task result exceeds inline limit and must be returned as "
         "Path/DataFrame/Series/ndarray for DataRef storage"
@@ -811,10 +852,11 @@ def _normalize_stream_item_value(
     object_dir: str,
     serialization_mode: str = "",
     use_transport_result: Optional[bool] = None,
+    result_limits: tuple = (),
 ) -> Any:
     del object_dir
     result_policy = get_payload_policy("result")
-    result_limit = result_policy.inline_result_hard_limit_bytes
+    result_limit = result_limits[1] if result_limits else result_policy.inline_result_hard_limit_bytes
     try:
         if bool(use_transport_result):
             transport = encode_transport_payload_bytes(
@@ -851,6 +893,7 @@ def _normalize_user_return(
     object_dir: str,
     serialization_mode: str = "",
     use_transport_result: Optional[bool] = None,
+    result_limits: tuple = (),
 ) -> Tuple[str, Optional[Any], str, str]:
     def _normalize_status(v: Any) -> str:
         s = str(v or "SUCCEEDED").strip().upper()
@@ -867,7 +910,7 @@ def _normalize_user_return(
                 result,
                 object_dir=object_dir,
                 serialization_mode=serialization_mode,
-                use_transport_result=use_transport_result,
+                use_transport_result=use_transport_result, result_limits=result_limits,
             )
             if result is not None
             else None
@@ -884,7 +927,7 @@ def _normalize_user_return(
                 result,
                 object_dir=object_dir,
                 serialization_mode=serialization_mode,
-                use_transport_result=use_transport_result,
+                use_transport_result=use_transport_result, result_limits=result_limits,
             )
             if result is not None
             else None
@@ -897,7 +940,7 @@ def _normalize_user_return(
             ret,
             object_dir=object_dir,
             serialization_mode=serialization_mode,
-            use_transport_result=use_transport_result,
+            use_transport_result=use_transport_result, result_limits=result_limits,
         ),
         "",
         "",

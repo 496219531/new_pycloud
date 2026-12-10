@@ -1242,6 +1242,7 @@ def _execute_payload_in_subprocess(
     invoke_context: Optional[Dict[str, Any]] = None,
     stream_queue: Optional[object] = None,
     source_kind: str = SOURCE_KIND_ARTIFACT,
+    result_limits: tuple = (),
 ) -> Tuple[str, Optional[dict], str, str, Dict[str, float]]:
     decode_start = time.perf_counter()
     decode_end = decode_start
@@ -1401,6 +1402,7 @@ def _execute_payload_in_subprocess(
                                         object_dir=object_dir,
                                         serialization_mode=serialization_mode,
                                         use_transport_result=use_transport_result,
+                                        result_limits=result_limits,
                                     )
                                     stream_queue.put(
                                         {
@@ -1415,6 +1417,7 @@ def _execute_payload_in_subprocess(
                                     object_dir=object_dir,
                                     serialization_mode=serialization_mode,
                                     use_transport_result=use_transport_result,
+                                    result_limits=result_limits,
                                 )
                                 if status_text != "SUCCEEDED":
                                     encode_end = time.perf_counter()
@@ -1448,6 +1451,7 @@ def _execute_payload_in_subprocess(
                             object_dir=object_dir,
                             serialization_mode=serialization_mode,
                             use_transport_result=use_transport_result,
+                            result_limits=result_limits,
                         )
                     except LargeResultError:
                         raise

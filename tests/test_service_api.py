@@ -3255,6 +3255,11 @@ def test_service_local_ipc_client_reuses_thread_connection(monkeypatch):
         def send(self, request):
             self.request = dict(request or {})
 
+        def send_bytes(self, message):
+            from multiprocessing.reduction import ForkingPickler
+
+            self.request = ForkingPickler.loads(message)
+
         def poll(self, timeout):
             del timeout
             return True
@@ -8776,3 +8781,33 @@ class TestIntegration:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_local_ipc_slow_call_uses_call_timeout_and_preserves_registry(tmp_path, monkeypatch):
+    from pycloud_parallel.controlplane.local_ipc import LocalServiceClient, start_local_service_ipc
+
+    monkeypatch.setenv("PYCLOUD_LOCAL_IPC_DIR", str(tmp_path / "ipc"))
+
+    class Node:
+        node_id = node_instance_id = "slow-test"
+        methods = ["run"]
+        object_dir = tmp_path / "objects"
+
+        def call_balanced(self, method, payload, **kwargs):
+            time.sleep(payload["delay"])
+            return self.node_id, {"ok": True, "data": 42}
+
+    server = start_local_service_ipc(node=Node(), service_name="slow-test")
+    client = LocalServiceClient(service_name="slow-test", timeout_sec=0.1)
+    try:
+        assert client.call(method="run", payload={"delay": 0.2}, timeout_sec=2)["data"] == 42
+        with pytest.raises(TimeoutError):
+            client.call(method="run", payload={"delay": 0.2}, timeout_sec=0.1)
+        other = LocalServiceClient(service_name="slow-test", timeout_sec=1)
+        try:
+            assert other.call(method="run", payload={"delay": 0})["data"] == 42
+        finally:
+            other.close()
+    finally:
+        client.close()
+        server.close()

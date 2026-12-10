@@ -13,7 +13,7 @@ from unittest.mock import patch
 import pandas as pd
 import pytest
 
-from pycloud_parallel.controlplane.job_queue import JobQueueManager
+from pycloud_parallel.controlplane.job_queue import JobQueueManager, _preview_job_value
 from pycloud_parallel.controlplane.job_orchestrator import (
     JOB_ORCHESTRATOR_EXPORT_METHODS,
     JOB_ORCHESTRATOR_SERVICE_MODULE,
@@ -682,6 +682,29 @@ def test_reorder_waiting_job_updates_waiting_order() -> None:
     assert [item["job_id"] for item in summary["waiting_jobs"]] == ["job-3", "job-1", "job-2"]
 
 
+def test_submit_after_manual_reorder_respects_first_lower_priority() -> None:
+    queue = JobQueueManager()
+    for job_id, priority in [("high", 9), ("low", 1)]:
+        queue.submit_job(_hook_job_payload(job_id=job_id, priority=priority))
+    queue.reorder_job("low", direction="up")
+    queue.submit_job(_hook_job_payload(job_id="medium", priority=5))
+    queue.submit_job(_hook_job_payload(job_id="tail", priority=0))
+    assert queue._waiting_order == ["medium", "low", "high", "tail"]
+
+
+def test_job_preview_stops_before_visiting_large_result_tail() -> None:
+    class LongList(list):
+        def __iter__(self):
+            yield from range(100)
+            raise AssertionError("visited result tail")
+
+    preview = _preview_job_value({"items": LongList()})
+    assert len(preview) == 160
+    assert preview.startswith('{"items":[0,1,2')
+    assert preview.endswith("...")
+    assert _preview_job_value({"small": ["例", True]}) == '{"small":["例",true]}'
+
+
 def test_job_queue_summary_includes_timing_aggregate() -> None:
     queue = JobQueueManager()
     first = queue.submit_job(_hook_job_payload(job_id="job-timing-1"))
@@ -808,6 +831,8 @@ def test_run_job_with_hooks_uses_generator_handler_and_finalize() -> None:
 
         def imap_unordered(self, payloads, **kwargs):
             assert kwargs["max_in_flight"] >= 1
+            assert kwargs["retry_on_result_timeout"] is False
+            assert kwargs["result_timeout_sec"] == 600
             assert kwargs["max_infra_retries"] == 1
             assert kwargs["retry_backoff_ms"] == 0
             items = list(payloads)
@@ -1836,9 +1861,14 @@ def test_job_queue_submit_interprets_task_serialization_mode_for_future_task_poo
         source=b"def run(**_kwargs):\n    return {}\n\ndef task_generator(**_kwargs):\n    return []\n",
         entry_module="job_demo",
         task_serialization_mode="pickle_stable_v1",
+        submit_timeout_sec=90, result_timeout_sec=1800, max_infra_retries=2, retry_on_result_timeout=True,
     )
 
     assert resp == {"ok": True}
+    assert captured["submit_timeout_sec"] == 90
+    assert captured["result_timeout_sec"] == 1800
+    assert captured["max_infra_retries"] == 2
+    assert captured["retry_on_result_timeout"] is True
     assert captured["task_serialization_mode"] == "pickle_stable_v1"
 
 
@@ -3152,3 +3182,34 @@ def test_job_queue_client_get_job_status_defaults_to_metadata_only() -> None:
 
     assert resp["job"]["job_id"] == "job-1"
     assert captured["payload"] == {"job_id": "job-1", "include_details": False}
+
+
+def test_ref_renewal_continues_while_scheduler_runs_long_job(monkeypatch):
+    import threading
+
+    manager = JobQueueManager()
+    running = threading.Event()
+    finish = threading.Event()
+    renewed = threading.Event()
+
+    def run(job_id):
+        running.set()
+        finish.wait(5)
+        with manager._lock:
+            manager._jobs[job_id].status = "SUCCEEDED"
+
+    monkeypatch.setattr(manager, "_run_job", run)
+    manager.submit_job(_hook_job_payload(job_id="long"))
+    waiting = manager.submit_job(_hook_job_payload(job_id="waiting"))
+    waiting.staged_ref_ids = ["ref"]
+    waiting.last_ref_touch_at = waiting.submitted_at - timedelta(hours=1)
+    monkeypatch.setattr(manager, "_touch_job_refs_snapshot", lambda **kwargs: renewed.set() if running.is_set() else None)
+    monkeypatch.setattr(manager, "_release_job_refs", lambda state: None)
+    try:
+        manager.start(controlplane_target="local")
+        assert running.wait(2)
+        assert renewed.wait(2)
+        assert waiting.status == "WAITING"
+    finally:
+        finish.set()
+        manager.close()

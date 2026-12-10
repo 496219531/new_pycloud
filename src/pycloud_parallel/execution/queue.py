@@ -127,12 +127,14 @@ class QueueServiceClient:
         *,
         client_id: str = "",
         auth_token: str = "",
+        infocenter_token: str = "",
         timeout_sec: float = 10.0,
         service_name: str = "job-orchestrator",
         task_serialization_mode: str = "",
     ) -> None:
         self.target = str(target or "").strip()
         self.client_id = str(client_id or "").strip()
+        self.infocenter_token = infocenter_token
         self._client_scope = self.client_id
         self.timeout_sec = max(0.1, float(timeout_sec))
         self.service_name = str(service_name or "job-orchestrator").strip() or "job-orchestrator"
@@ -527,6 +529,10 @@ class QueueServiceClient:
         task_resource_paths: Optional[Sequence[Any]] = None,
         task_serialization_mode: str = "",
         reset_pool: bool = False,
+        submit_timeout_sec: Optional[float] = None,
+        result_timeout_sec: Optional[float] = None,
+        max_infra_retries: Optional[int] = None,
+        retry_on_result_timeout: bool = False,
         update_globals: Any = _JOB_UPDATE_GLOBALS_AUTO,
         handle_result_callable: str = "",
         finalize_callable: str = "",
@@ -553,12 +559,20 @@ class QueueServiceClient:
             handle_result_callable=handle_result_callable,
             finalize_callable=finalize_callable,
         )
+        if submit_timeout_sec is not None:
+            payload["submit_timeout_sec"] = submit_timeout_sec
+        if result_timeout_sec is not None:
+            payload["result_timeout_sec"] = result_timeout_sec
+        if max_infra_retries is not None:
+            payload["max_infra_retries"] = max_infra_retries
+        if retry_on_result_timeout:
+            payload["retry_on_result_timeout"] = True
         return self.submit_job(payload)
 
     def recent_job_ids(self) -> List[str]:
         return list(self._recent_job_ids)
 
-    def get_job_status(self, job_id: str, *, include_details: bool = False) -> Dict[str, object]:
+    def get_job_status(self, job_id: str, *, include_details: bool = False, materialize_results: bool = True) -> Dict[str, object]:
         normalized = str(job_id or "").strip()
         if not normalized:
             raise ValueError("JobQueue.get_job_status() requires job_id")
@@ -571,12 +585,43 @@ class QueueServiceClient:
         }
         if str(self.serialization_mode or "").strip() and self.serialization_mode != "legacy_v1":
             call_kwargs["serialization_mode"] = self.serialization_mode
-        return _decode_job_response_payload(
+        body = _decode_job_response_payload(
             self._call_job_orchestrator(
                 effective_policy=effective_policy,
                 **call_kwargs,
             )
         )
+
+        if include_details and materialize_results:
+            self._restore_job_results(body)
+        return body
+
+    def _restore_job_results(self, body):
+        job = body.get("job")
+        if isinstance(job, dict):
+            chunks = job.get("result_chunks", [])
+            if chunks:
+                rows = []
+                for ref in chunks:
+                    rows.extend(self.fetch_job_result(ref))
+                rows.extend(job.get("results", []))
+                job["results"] = rows
+            if job.get("final_result_from_rows"):
+                job["final_result"] = {"results": [
+                    {"index": row["index"], "result": row["result"]} for row in job["results"]
+                ]}
+            if job.get("final_result_ref"):
+                job["final_result"] = self.fetch_job_result(job["final_result_ref"])
+
+    def fetch_job_result(self, ref, *, target_path: str = ""):
+        """Fetch a published result chunk or final result, optionally as a file."""
+        if _is_local_target(self.target):
+            if target_path:
+                return self._service.download_result_to_file(ref, target_path=target_path)
+            return self._service.fetch_result_data(ref)
+        from pycloud_parallel.controlplane.data_plane_client import DataPlaneClient
+        client = DataPlaneClient(self.target, timeout_sec=self.timeout_sec, infocenter_token=self.infocenter_token)
+        return client.fetch_ref_data(ref, target_path=target_path)
 
     def cancel_job(self, job_id: str) -> Dict[str, object]:
         normalized = str(job_id or "").strip()
@@ -591,32 +636,37 @@ class QueueServiceClient:
         }
         if str(self.serialization_mode or "").strip() and self.serialization_mode != "legacy_v1":
             call_kwargs["serialization_mode"] = self.serialization_mode
-        return _decode_job_response_payload(
+        body = _decode_job_response_payload(
             self._call_job_orchestrator(
                 effective_policy=effective_policy,
                 **call_kwargs,
             )
         )
+        self._restore_job_results(body)
+        return body
 
     def wait_for_terminal(
         self,
         job_id: str,
         *,
-        timeout_sec: float = 30.0,
+        timeout_sec: Optional[float] = 30.0,
         poll_interval_sec: float = 0.5,
         include_details: bool = True,
+        materialize_results: bool = True,
     ) -> Dict[str, object]:
         normalized = str(job_id or "").strip()
         if not normalized:
             raise ValueError("JobQueue.wait_for_terminal() requires job_id")
-        deadline = time.time() + max(0.1, float(timeout_sec))
-        while time.time() < deadline:
+        deadline = None if timeout_sec is None else time.monotonic() + max(0.1, float(timeout_sec))
+        while deadline is None or time.monotonic() < deadline:
             payload = self.get_job_status(normalized, include_details=False)
             job = dict(payload.get("job") or {})
             status = str(job.get("status", "") or "")
             if status in {"SUCCEEDED", "FAILED", "CANCELLED"}:
                 if include_details:
-                    return self.get_job_status(normalized, include_details=True)
+                    if materialize_results:
+                        return self.get_job_status(normalized, include_details=True)
+                    return self.get_job_status(normalized, include_details=True, materialize_results=False)
                 return payload
             time.sleep(max(0.05, float(poll_interval_sec)))
         raise TimeoutError(f"job did not reach terminal state before timeout: {normalized}")

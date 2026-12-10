@@ -34,7 +34,7 @@ from pycloud_parallel.controlplane.artifact import (
     _normalize_dependency_policy_mode,
     _resolve_package_format,
 )
-from pycloud_parallel.controlplane.client_transport import _materialize_downloaded_result, _normalize_http_response_body
+from pycloud_parallel.controlplane.client_transport import _materialize_temporary_result, _normalize_http_response_body
 from pycloud_parallel.controlplane.client_transport_runtime import (
     RuntimeTransportRequest,
     pack_binary_sidecar,
@@ -643,6 +643,7 @@ class NodeControlHttpApp:
         blob = base64.b64decode(str(payload.get("code_b64", "") or "").encode("utf-8"))
         try:
             pool = self.state.create_task_pool(
+                policy_id=str(payload.get("policy_id") or ""),
                 owner_client_id=meta.owner_client_id,
                 pool_name=meta.pool_name,
                 sha256=meta.sha256,
@@ -1470,7 +1471,7 @@ class HttpNodeControlClient:
         data_ref = maybe_data_ref(result_ref)
         if data_ref is None:
             raise TypeError("result_ref must be a DataRef-compatible value")
-        path = self.download_object_to_file(object_id=data_ref.object_id, target_path=target_path)
+        path = self.download_object_to_file(object_id=data_ref.object_id, target_path=target_path, expected_size=data_ref.size_bytes)
         self._release_data_ref_if_consumed(data_ref)
         return path
 
@@ -1503,10 +1504,11 @@ class HttpNodeControlClient:
         tmp.close()
         try:
             download_started_at = time.perf_counter()
-            self.download_result_to_file(data_ref, target_path=str(tmp_path))
+            self.download_object_to_file(object_id=data_ref.object_id, target_path=str(tmp_path), expected_size=data_ref.size_bytes)
             download_ms = (time.perf_counter() - download_started_at) * 1000.0
             materialize_started_at = time.perf_counter()
-            result = _materialize_downloaded_result(tmp_path, result_ref=data_ref)
+            result = _materialize_temporary_result(tmp_path, result_ref=data_ref)
+            self._release_data_ref_if_consumed(data_ref)
             materialize_ms = (time.perf_counter() - materialize_started_at) * 1000.0
             log_payload_flow(
                 "result_ref_fetch_done",
@@ -1552,6 +1554,7 @@ class HttpNodeControlClient:
         *,
         owner_client_id: str,
         pool_name: str = "",
+        policy_id: str = "",
         blob: bytes,
         runtime: str,
         entry_module: str,
@@ -1606,6 +1609,8 @@ class HttpNodeControlClient:
             ),
         )
         payload = {"meta": _message_to_dict(meta), "code_b64": base64.b64encode(bytes(blob)).decode("ascii")}
+        if policy_id:
+            payload["policy_id"] = policy_id
         if str(expected_node_instance_id or "").strip():
             payload["expected_node_instance_id"] = str(expected_node_instance_id or "").strip()
         if str(create_request_id or "").strip():
