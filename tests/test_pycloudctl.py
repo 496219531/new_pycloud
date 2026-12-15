@@ -2,6 +2,7 @@ from __future__ import annotations
 
 """Tests for the pycloudctl CLI surface."""
 
+import hashlib
 import json
 import os
 from datetime import datetime, timedelta, timezone
@@ -1615,12 +1616,12 @@ def test_gc_segments_compacts_live_segment_and_deletes_orphan_segment(tmp_path, 
     segments_dir.mkdir(parents=True, exist_ok=True)
 
     stale_id = object_id_from_sha256_hex("3" * 64)
-    live_id = object_id_from_sha256_hex("4" * 64)
     orphan_segment = segments_dir / "segment-orphan.bin"
     orphan_segment.write_bytes(b"orphan")
     segment_path = segments_dir / "segment-live.bin"
     stale_blob = b"dead"
     live_blob = b"live-data"
+    live_id = object_id_from_sha256_hex(hashlib.sha256(live_blob).hexdigest())
     segment_path.write_bytes(stale_blob + live_blob)
     old_time = (datetime.now(timezone.utc) - timedelta(days=8)).isoformat()
     recent_time = datetime.now(timezone.utc).isoformat()
@@ -1678,7 +1679,8 @@ def test_gc_segments_compacts_live_segment_and_deletes_orphan_segment(tmp_path, 
     meta = json.loads((meta_dir / f"{live_id.replace('sha256:', '')}.json").read_text(encoding="utf-8"))
     assert int(meta["segment_offset"]) == 0
     assert int(meta["segment_length"]) == len(live_blob)
-    assert segment_path.read_bytes() == live_blob
+    assert not segment_path.exists()
+    assert (object_dir / meta["segment_relpath"]).read_bytes() == live_blob
 
 
 def test_gc_codes_deletes_stale_code_dirs(tmp_path, capsys):
@@ -2935,3 +2937,137 @@ def test_spawn_server_debug_uses_terminal_windows_on_macos(tmp_path, monkeypatch
     assert captured["log_path"] == tmp_path / "logs" / "service.log"
     assert captured["args"] == ["--role", "controlplane"]
     assert captured["env"]["PYCLOUD_INLINE_PAYLOAD_THRESHOLD_BYTES"] == "1048576"
+
+
+def _storage_gc_args(tmp_path, *options):
+    return ctl.build_parser().parse_args([
+        "--runtime-root", str(tmp_path), "gc", "--artifact-dir", str(tmp_path / "cache"),
+        "--scope", "objects", "--older-than-hours", "1", *options,
+    ])
+
+
+@pytest.mark.parametrize("backend", ["file", "segment"])
+def test_gc_keeps_old_local_pins_without_registry(tmp_path, capsys, backend):
+    from pycloud_parallel.controlplane.node import results
+    from pycloud_parallel.controlplane.node.filesystem import _object_meta_path
+    from pycloud_parallel.controlplane.node.object_meta import _pin_object_meta
+
+    root = tmp_path / "cache" / "objects"
+    if backend == "file":
+        source = tmp_path / "source.bin"
+        source.write_bytes(b"kept")
+        stored = results._store_result_path(source, object_dir=str(root))
+    else:
+        stored = results._commit_result_segment(b"kept", object_dir=str(root), fmt="bin", materialize_as="path")
+    assert _pin_object_meta(root, object_id=stored.object_id, ref_id="job-input-held")
+    meta_path = _object_meta_path(root, object_id=stored.object_id)
+    meta = json.loads(meta_path.read_text())
+    meta["last_at"] = "2000-01-01T00:00:00+00:00"
+    _write_json(meta_path, meta)
+    for options in (["--dry-run"], []):
+        assert ctl._cmd_gc(_storage_gc_args(tmp_path, *options)) == 0
+        report = json.loads(capsys.readouterr().out)
+        assert not report["deleted_objects"]
+        assert report["kept_objects"][0]["reason"] == "pinned"
+        assert meta_path.exists() and Path(report["kept_objects"][0]["path"]).exists()
+
+
+@pytest.mark.parametrize("failure", ["offline", "truncated"])
+def test_gc_registry_failure_stops_before_mutations(tmp_path, monkeypatch, capsys, failure):
+    root = tmp_path / "cache" / "objects"
+    segments = root / "segments"
+    segments.mkdir(parents=True)
+    orphan = segments / "orphan.bin"
+    orphan.write_bytes(b"live")
+
+    def list_refs(client, *, limit):
+        if failure == "offline":
+            raise TimeoutError("offline")
+        return [{"storage_id": "sha256:" + "1" * 64}] * limit
+
+    monkeypatch.setattr(ctl.InfoCenterClient, "list_data_refs", list_refs)
+    assert ctl._cmd_gc(_storage_gc_args(tmp_path, "--target", "http://test.invalid")) != 0
+    assert "cannot verify" in json.loads(capsys.readouterr().out)["error"]
+    assert orphan.read_bytes() == b"live"
+
+
+@pytest.mark.parametrize("failure", ["rename", "first_meta", "second_meta"])
+def test_gc_interrupted_compaction_remains_readable_and_retryable(tmp_path, monkeypatch, failure):
+    from pycloud_parallel.controlplane.node import results
+    from pycloud_parallel.controlplane.node.filesystem import _object_meta_path
+
+    root = tmp_path / "cache" / "objects"
+    store = results._data_store_for_object_dir(str(root))
+    dead, a, b = [
+        results._commit_result_segment(blob, object_dir=str(root), fmt="bin", materialize_as="bytes")
+        for blob in (b"DEAD", b"LIVE", b"ALSO-LIVE")
+    ]
+    assert dead.segment_relpath == a.segment_relpath == b.segment_relpath
+    _object_meta_path(root, object_id=dead.object_id).unlink()
+    refs = [store.data_ref_from_stored_artifact(item) for item in (a, b)]
+    old_path = root / a.segment_relpath
+    original_replace = os.replace
+    meta_writes = 0
+
+    def fail_replace(src, dst):
+        nonlocal meta_writes
+        path = Path(dst)
+        if path.suffix == ".json":
+            meta_writes += 1
+        if ((failure == "rename" and path.suffix == ".bin")
+                or (failure == "first_meta" and meta_writes == 1)
+                or (failure == "second_meta" and meta_writes == 2)):
+            raise OSError("injected failure")
+        original_replace(src, dst)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ctl, "FILE_HASH_CHUNK_SIZE_BYTES", 2)
+        patch.setattr(ctl.os, "replace", fail_replace)
+        with pytest.raises(OSError, match="injected failure"):
+            ctl._cmd_gc(_storage_gc_args(tmp_path))
+    assert old_path.read_bytes() == b"DEADLIVEALSO-LIVE"
+    assert not list(root.rglob("*.tmp"))
+    assert [store.resolve_data_ref(ref) for ref in refs] == [b"LIVE", b"ALSO-LIVE"]
+    assert ctl._cmd_gc(_storage_gc_args(tmp_path)) == 0
+    assert [store.resolve_data_ref(ref) for ref in refs] == [b"LIVE", b"ALSO-LIVE"]
+    assert sum(path.stat().st_size for path in (root / "segments").glob("*.bin")) == 13
+
+
+def test_gc_corrupt_source_cannot_be_published(tmp_path):
+    from pycloud_parallel.controlplane.node import results
+    from pycloud_parallel.controlplane.node.filesystem import _object_meta_path
+
+    root = tmp_path / "cache" / "objects"
+    stored = results._commit_result_segment(b"valid", object_dir=str(root), fmt="bin", materialize_as="bytes")
+    path = root / stored.segment_relpath
+    path.write_bytes(b"wrong-unused-tail")
+    meta = _object_meta_path(root, object_id=stored.object_id)
+    before = meta.read_bytes()
+    with pytest.raises(IOError, match="checksum mismatch"):
+        ctl._cmd_gc(_storage_gc_args(tmp_path))
+    assert meta.read_bytes() == before
+    assert list(path.parent.iterdir()) == [path]
+
+
+def test_gc_rechecks_many_orphans_in_batches_and_preserves_new_refs(tmp_path, monkeypatch):
+    from pycloud_parallel.controlplane.node import object_meta, results
+
+    root = tmp_path / "cache" / "objects"
+    stored = results._commit_result_segment(b"live", object_dir=str(root), fmt="bin", materialize_as="bytes")
+    segments = root / "segments"
+    for i in range(120):
+        (segments / f"unused-{i}.bin").write_bytes(b"unused")
+    scans = 0
+    scan = object_meta._live_segment_relpaths
+
+    def tracked_scan(directory):
+        nonlocal scans
+        scans += 1
+        return scan(directory)
+
+    monkeypatch.setattr(object_meta, "_live_segment_relpaths", tracked_scan)
+    # Simulate an outdated candidate list that also includes the live segment.
+    candidates = [path.relative_to(root).as_posix() for path in segments.iterdir()]
+    object_meta._cleanup_orphan_segments(root, candidates)
+    assert list(segments.iterdir()) == [root / stored.segment_relpath]
+    assert 0 < scans <= 8

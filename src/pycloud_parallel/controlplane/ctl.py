@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import contextlib
 from datetime import datetime, timedelta, timezone
+import hashlib
 import io
 import json
 import os
@@ -30,6 +31,7 @@ except ModuleNotFoundError:
     import tomli as tomllib
 
 from pycloud_parallel.controlplane.config import (
+    FILE_HASH_CHUNK_SIZE_BYTES,
     NODE_MAX_WORKERS,
     NODE_QUEUE_CAPACITY,
     NODE_WORKER_CAPACITY,
@@ -42,7 +44,15 @@ from pycloud_parallel.controlplane.netutil import resolve_public_host, split_hos
 from pycloud_parallel.controlplane.node_control_client import NodeControlClient
 from pycloud_parallel.data.ref import maybe_data_ref
 from pycloud_parallel.data.ref import normalize_object_format, normalize_object_id, object_format_suffix, object_storage_path
+from pycloud_parallel.controlplane.node.object_meta import (
+    _cleanup_orphan_segments,
+    _object_guard,
+    _object_meta_pinned_ref_ids,
+    _segment_guard,
+    _storage_guard,
+)
 from pycloud_parallel.controlplane.node.filesystem import (
+    _atomic_write_json,
     _code_index_link_path,
     _code_index_meta_path,
     _ensure_code_index_entry,
@@ -2202,11 +2212,6 @@ def _parse_iso_datetime(value: object, *, fallback: datetime | None = None) -> d
     return fallback or datetime.now(timezone.utc)
 
 
-def _write_json(path: Path, payload: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
-
-
 def _format_size_bytes(size_bytes: int) -> str:
     size = max(0, int(size_bytes or 0))
     units = ["B", "KB", "MB", "GB", "TB"]
@@ -2440,13 +2445,10 @@ def _collect_active_data_ref_object_ids(target: str) -> set[str]:
     normalized_target = str(target or "").strip()
     if not normalized_target:
         return set()
-    try:
-        from pycloud_parallel.controlplane.infocenter_client import InfoCenterClient
-
-        with InfoCenterClient(normalized_target, timeout_sec=3.0) as client:
-            refs = list(client.list_data_refs(limit=5000))
-    except Exception:
-        return set()
+    with InfoCenterClient(normalized_target, timeout_sec=3.0) as client:
+        refs = list(client.list_data_refs(limit=5000))
+    if len(refs) >= 5000:
+        raise RuntimeError("registry reference list may be truncated at 5000 entries")
 
     live: set[str] = set()
     for item in refs:
@@ -2543,24 +2545,49 @@ def _compact_segment_file(object_dir: Path, *, relpath: str, refs: List[Dict[str
             **plan,
             "compacted": False,
         }
-    tmp_path = segment_path.with_suffix(segment_path.suffix + ".tmp")
-    current_offset = 0
-    with segment_path.open("rb") as src, tmp_path.open("wb") as dst:
-        for ref in refs:
-            src.seek(int(ref["segment_offset"]))
-            blob = src.read(int(ref["segment_length"]))
-            if len(blob) != int(ref["segment_length"]):
-                raise RuntimeError(f"segment compaction failed: truncated read for {ref['object_id']}")
-            dst.write(blob)
+    # Publish a new generation first. After an interruption every metadata
+    # record still points to a complete range in either the old or new file.
+    replacement = segment_path.with_name(f"segment-gc-{uuid.uuid4().hex}.bin")
+    new_relpath = replacement.relative_to(object_dir.resolve()).as_posix()
+    tmp_path = replacement.with_suffix(".tmp")
+    offsets = []
+    try:
+        with segment_path.open("rb") as src, tmp_path.open("xb") as dst:
+            for ref in refs:
+                offsets.append(dst.tell())
+                src.seek(int(ref["segment_offset"]))
+                remaining = int(ref["segment_length"])
+                digest = hashlib.sha256()
+                while remaining:
+                    chunk = src.read(min(remaining, FILE_HASH_CHUNK_SIZE_BYTES))
+                    if not chunk:
+                        raise IOError(f"truncated segment record: {ref['object_id']}")
+                    digest.update(chunk)
+                    dst.write(chunk)
+                    remaining -= len(chunk)
+                if f"sha256:{digest.hexdigest()}" != ref["object_id"]:
+                    raise IOError(f"segment checksum mismatch: {ref['object_id']}")
+            dst.flush()
+            os.fsync(dst.fileno())
+        os.replace(tmp_path, replacement)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+    for ref, offset in zip(refs, offsets):
+        with _object_guard(object_dir, ref["object_id"]), _segment_guard(object_dir, new_relpath):
             meta = _load_json(ref["meta_path"])
-            meta["segment_offset"] = current_offset
-            meta["segment_length"] = int(ref["segment_length"])
-            _write_json(ref["meta_path"], meta)
-            current_offset += int(ref["segment_length"])
-    os.replace(tmp_path, segment_path)
+            if (meta.get("object_id") != ref["object_id"] or meta.get("segment_relpath") != relpath
+                    or int(meta.get("segment_offset", 0)) != ref["segment_offset"]):
+                continue  # Released or republished while copying.
+            if not replacement.is_file():
+                raise IOError("compacted segment was reclaimed during publication")
+            meta.update(segment_relpath=new_relpath, segment_offset=offset, segment_length=ref["segment_length"])
+            _atomic_write_json(ref["meta_path"], meta, sync=True)
+
     return {
         "segment_relpath": relpath,
-        "path": str(segment_path),
+        "path": str(replacement),
+        "new_segment_relpath": new_relpath,
         **plan,
         "compacted": True,
     }
@@ -2592,6 +2619,22 @@ def _cmd_gc(args: argparse.Namespace) -> int:
             )
             return 2
     object_dir = artifact_dir / "objects"
+    registry_ids = set()
+    if args.scope in ("objects", "all") and object_dir.exists():
+        try:
+            registry_ids = _collect_active_data_ref_object_ids(str(getattr(args, "target", "") or "").strip())
+        except Exception as exc:
+            print(json.dumps({"ok": False, "error": f"gc cannot verify active data refs: {exc}"}))
+            return 2
+        if not args.dry_run:
+            # Only one collector may enumerate or migrate segment generations.
+            with _storage_guard(object_dir, "gc"):
+                return _gc_artifacts(args, artifact_dir, registry_ids)
+    return _gc_artifacts(args, artifact_dir, registry_ids)
+
+
+def _gc_artifacts(args: argparse.Namespace, artifact_dir: Path, active_registry_object_ids: set[str]) -> int:
+    object_dir = artifact_dir / "objects"
     meta_dir = _object_meta_dir(object_dir)
     cutoff = datetime.now(timezone.utc) - timedelta(hours=max(1, int(args.older_than_hours)))
     deleted_objects: List[Dict[str, object]] = []
@@ -2601,7 +2644,6 @@ def _cmd_gc(args: argparse.Namespace) -> int:
     deleted_segments: List[Dict[str, object]] = []
     kept_segments: List[Dict[str, object]] = []
     compacted_segments: List[Dict[str, object]] = []
-    active_registry_object_ids = _collect_active_data_ref_object_ids(str(getattr(args, "target", "") or "").strip())
 
     if args.scope in ("codes", "all"):
         codes_dir = artifact_dir / "codes"
@@ -2674,6 +2716,10 @@ def _cmd_gc(args: argparse.Namespace) -> int:
                 "size_bytes": int(meta.get("size_bytes", 0) or (backing_path.stat().st_size if backing_path is not None and backing_path.exists() else 0)),
                 "last_at": last_at.astimezone(timezone.utc).isoformat(),
             }
+            if _object_meta_pinned_ref_ids(meta):
+                row["reason"] = "pinned"
+                kept_objects.append(row)
+                continue
             if object_id in live_object_ids:
                 row["reason"] = "referenced_by_current_globals"
                 kept_objects.append(row)
@@ -2686,19 +2732,25 @@ def _cmd_gc(args: argparse.Namespace) -> int:
                 row["reason"] = "recently_used"
                 kept_objects.append(row)
                 continue
-            deleted_objects.append(row)
             if not args.dry_run:
-                with contextlib.suppress(FileNotFoundError):
-                    meta_path.unlink()
-                if storage_backend != "segment" and backing_path is not None:
-                    with contextlib.suppress(FileNotFoundError):
-                        backing_path.unlink()
+                with _object_guard(object_dir, object_id):
+                    if _load_json(meta_path) != meta:
+                        row["reason"] = "changed_during_gc"
+                        kept_objects.append(row)
+                        continue
+                    meta_path.unlink(missing_ok=True)
+                    if storage_backend != "segment" and backing_path is not None:
+                        backing_path.unlink(missing_ok=True)
+            deleted_objects.append(row)
 
         segment_refs = _segment_ref_rows_from_meta(object_dir, meta_dir)
         segments_root = _segment_dir(object_dir)
         if segments_root.exists():
-            for segment_path in sorted(path for path in segments_root.glob("**/*") if path.is_file()):
-                relpath = segment_path.resolve().relative_to(object_dir.resolve()).as_posix()
+            segments = sorted(path for path in segments_root.rglob("*") if path.is_file() and not path.is_symlink())
+            orphan_paths = []
+            live_paths = []
+            for segment_path in segments:
+                relpath = segment_path.relative_to(object_dir).as_posix()
                 refs = segment_refs.get(relpath, [])
                 if not refs:
                     row = {
@@ -2707,11 +2759,20 @@ def _cmd_gc(args: argparse.Namespace) -> int:
                         "size_bytes": int(segment_path.stat().st_size),
                         "reason": "orphan_segment",
                     }
+                    orphan_paths.append(row)
+                else:
+                    live_paths.append((relpath, segment_path, refs))
+
+            if not args.dry_run:
+                _cleanup_orphan_segments(object_dir, [row["segment_relpath"] for row in orphan_paths])
+            for row in orphan_paths:
+                if not args.dry_run and Path(row["path"]).exists():
+                    row["reason"] = "changed_during_gc"
+                    kept_segments.append(row)
+                else:
                     deleted_segments.append(row)
-                    if not args.dry_run:
-                        with contextlib.suppress(FileNotFoundError):
-                            segment_path.unlink()
-                    continue
+
+            for relpath, segment_path, refs in live_paths:
                 plan = _segment_compaction_plan(segment_path, refs)
                 segment_row = {
                     "segment_relpath": relpath,
@@ -2723,7 +2784,10 @@ def _cmd_gc(args: argparse.Namespace) -> int:
                 if plan["needs_compaction"] and (not args.dry_run):
                     compacted = _compact_segment_file(object_dir, relpath=relpath, refs=refs)
                     compacted_segments.append(compacted)
-                    segment_row["reason"] = "compacted"
+                    segment_row.update(
+                        reason="compacted", segment_relpath=compacted["new_segment_relpath"],
+                        path=compacted["path"], size_bytes=plan["live_bytes"], wasted_bytes=0,
+                    )
                     kept_segments.append(segment_row)
                     continue
                 if plan["needs_compaction"]:
@@ -2731,6 +2795,10 @@ def _cmd_gc(args: argparse.Namespace) -> int:
                 else:
                     segment_row["reason"] = "in_use"
                 kept_segments.append(segment_row)
+
+            # Only reclaim retired generations after the metadata switches.
+            if compacted_segments:
+                _cleanup_orphan_segments(object_dir, [row["segment_relpath"] for row in compacted_segments])
 
     payload = {
         "ok": True,

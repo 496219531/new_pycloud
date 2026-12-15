@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections import deque
-from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, as_completed
 import contextlib
 from dataclasses import dataclass, replace
 from datetime import timedelta
@@ -83,6 +83,7 @@ from pycloud_parallel.execution.error_classifier import (
     is_dependency_runtime_error,
     is_retryable_compensation_failure,
     is_transport_timeout,
+    is_interrupted_response,
 )
 from pycloud_parallel.execution.scheduler import (
     SchedulerCandidate,
@@ -722,6 +723,8 @@ class _TaskPoolSessionBase(TaskExecutionSession):
             str(node_id): CandidateBreakerState() for node_id in self._pools.keys()
         }
         self._result_state_lock = threading.Lock()
+        self._result_pull_lock = threading.Lock()
+        self._result_cursors: Dict[str, str] = {}
         self._buffered_result_items: "deque[Tuple[str, pb2.TaskResult]]" = deque()
         self._exclusive_lock = threading.Lock()
         self._exclusive_mode = ""
@@ -1687,16 +1690,16 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                 )
                 self.node_lost_failed_tasks += 1
 
-    def _submit_task_items_to_node(
+    def _submit_task_batches(
         self,
         node_id: str,
         items: Sequence[pb2.TaskSubmitItem],
         *,
         job_id: str = "",
         timeout_sec: Optional[float] = None,
-    ) -> pb2.SubmitTasksResponse:
+    ) -> Iterator[pb2.SubmitTasksResponse]:
         if not items:
-            return pb2.SubmitTasksResponse(ok=True, accepted=[], rejected=[], node_credit=0)
+            return
         pool = self._pools[node_id]
         node = self.nodes.get(node_id)
         limit = _node_submit_http_body_limit(node, pool)
@@ -1717,9 +1720,6 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                 current_size += item_size
             if current:
                 batches.append(current)
-        accepted: List[pb2.TaskAccepted] = []
-        rejected: List[pb2.TaskRejected] = []
-        node_credit = 0
         for batch in batches:
             submit_kwargs = {"job_id": str(job_id or self.job_id).strip()}
             if timeout_sec is not None:
@@ -1727,11 +1727,25 @@ class _TaskPoolSessionBase(TaskExecutionSession):
             try:
                 resp = pool.submit_tasks(batch, **submit_kwargs)
             except TypeError as exc:
-                if "timeout_sec" not in submit_kwargs or "timeout_sec" not in str(exc):
+                if "timeout_sec" not in submit_kwargs or "unexpected keyword argument 'timeout_sec'" not in str(exc):
                     raise
                 submit_kwargs.pop("timeout_sec", None)
                 resp = pool.submit_tasks(batch, **submit_kwargs)
             self._register_pending_task_ids(resp.accepted, node_id=node_id)
+            yield resp
+
+    def _submit_task_items_to_node(
+        self,
+        node_id: str,
+        items: Sequence[pb2.TaskSubmitItem],
+        *,
+        job_id: str = "",
+        timeout_sec: Optional[float] = None,
+    ) -> pb2.SubmitTasksResponse:
+        accepted: List[pb2.TaskAccepted] = []
+        rejected: List[pb2.TaskRejected] = []
+        node_credit = 0
+        for resp in self._submit_task_batches(node_id, items, job_id=job_id, timeout_sec=timeout_sec):
             accepted.extend(resp.accepted)
             rejected.extend(resp.rejected)
             node_credit = int(resp.node_credit or node_credit or 0)
@@ -1827,12 +1841,15 @@ class _TaskPoolSessionBase(TaskExecutionSession):
         if not normalized:
             return
         with self._result_state_lock:
-            self._pending_task_ids.discard(normalized)
-            node_id = self._pending_task_node_ids.pop(normalized, "")
-            self._remove_replay_record_unlocked(normalized)
-            if node_id:
-                current = int(self._scheduler_state.local_inflight_by_candidate.get(node_id, 0) or 0)
-                self._scheduler_state.local_inflight_by_candidate[node_id] = max(0, current - 1)
+            self._mark_result_consumed_unlocked(normalized)
+
+    def _mark_result_consumed_unlocked(self, normalized: str) -> None:
+        self._pending_task_ids.discard(normalized)
+        node_id = self._pending_task_node_ids.pop(normalized, "")
+        self._remove_replay_record_unlocked(normalized)
+        if node_id:
+            current = int(self._scheduler_state.local_inflight_by_candidate.get(node_id, 0) or 0)
+            self._scheduler_state.local_inflight_by_candidate[node_id] = max(0, current - 1)
 
     def _pending_result_count(self) -> int:
         with self._result_state_lock:
@@ -1929,29 +1946,66 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                 self._exclusive_owner_thread_id = 0
                 self._exclusive_depth = 0
 
-    def _iter_buffered_result_items(
-        self,
-        *,
-        task_ids: Optional[Set[str]] = None,
-        max_count: int = 0,
-    ) -> List[Tuple[str, pb2.TaskResult]]:
-        with self._result_state_lock:
-            matched: List[Tuple[str, pb2.TaskResult]] = []
-            kept: "deque[Tuple[str, pb2.TaskResult]]" = deque()
-            while self._buffered_result_items:
-                node_id, item = self._buffered_result_items.popleft()
-                normalized = str(item.task_id or "").strip()
-                if not self._is_pending_task_id_unlocked(normalized):
+    def _drain_buffered_results(
+        self, task_ids: Optional[Set[str]], deferred_ids: Optional[Set[str]] = None,
+    ) -> Iterator[Tuple[str, pb2.TaskResult]]:
+        # Remove only the item being delivered. A closed generator leaves its
+        # remaining results available to the next collector.
+        while True:
+            with self._result_state_lock:
+                for index, (node_id, item) in enumerate(self._buffered_result_items):
+                    task_id = item.task_id.strip()
+                    if deferred_ids and task_id in deferred_ids:
+                        continue
+                    if task_ids is None or task_id in task_ids:
+                        break
+                else:
+                    return
+                del self._buffered_result_items[index]
+                if task_id not in self._pending_task_ids:
                     continue
-                if task_ids is not None and normalized not in task_ids:
-                    kept.append((node_id, item))
+                # Raw consumers own the receipt immediately. Data consumers
+                # commit it only after the file has been read and decoded.
+                if deferred_ids is None:
+                    self._mark_result_consumed_unlocked(task_id)
+                drained = not self._pending_task_ids
+            if drained:
+                self._ack_last_batches()
+            yield node_id, item
+
+    def _pull_result_batch(self, node_id: str, *, limit: int, wait_ms: int):
+        pool = self._pools[node_id]
+        key = getattr(pool, "pool_id", "") or node_id
+        with self._result_pull_lock:
+            cursor = self._result_cursors.get(key, "ack:0")
+            try:
+                response = pool.pull_results(limit=limit, wait_ms=wait_ms, cursor=cursor)
+            except Exception as exc:
+                # A dropped response may already have been dequeued by the node.
+                # Retry that cursor once before normal node-loss handling.
+                if not is_interrupted_response(exc):
+                    raise
+                response = pool.pull_results(limit=limit, wait_ms=0, cursor=cursor)
+            next_cursor = str(getattr(response, "next_cursor", "") or "")
+            if next_cursor.startswith("ack:"):
+                self._result_cursors[key] = next_cursor
+            return response
+
+    def _ack_last_batches(self) -> None:
+        # Earlier batches are acknowledged by the next pull. Release the last
+        # batch when a collector drains the pool, including on long-lived pools.
+        with self._result_pull_lock:
+            for node_id, pool in list(self._pools.items()):
+                key = getattr(pool, "pool_id", "") or node_id
+                cursor = self._result_cursors.get(key)
+                if not cursor:
                     continue
-                if max_count > 0 and len(matched) >= max_count:
-                    kept.append((node_id, item))
+                try:
+                    pool.pull_results(limit=1, wait_ms=0, cursor="finish:" + cursor)
+                except Exception:
+                    # A subsequent pull will send the same acknowledgement.
                     continue
-                matched.append((node_id, item))
-            self._buffered_result_items = kept
-            return matched
+                self._result_cursors.pop(key, None)
 
     def _task_result_to_item(self, node_id: str, task_result: pb2.TaskResult) -> ExecutionItem:
         resolved_node_id = str(self.nodes.get(node_id).node_id if node_id in self.nodes else node_id)
@@ -1970,7 +2024,14 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                 node_instance_id=str(node_id),
             )
         try:
-            data = self._pools[node_id]._client.fetch_result_data(task_result)  # noqa: SLF001
+            client = self._pools[node_id]._client
+            try:
+                data = client.fetch_result_data(task_result)
+            except Exception as exc:
+                if not (is_transport_timeout(exc) or is_interrupted_response(exc)):
+                    raise
+                # Re-read the same receipt, never resubmit the computation.
+                data = client.fetch_result_data(task_result)
             return ExecutionItem(
                 index=-1,
                 ok=True,
@@ -2036,6 +2097,7 @@ class _TaskPoolSessionBase(TaskExecutionSession):
         limit: int = 100,
         job_id: str = "",
         task_ids: Optional[Set[str]] = None,
+        deferred_ids: Optional[Set[str]] = None,
     ) -> Iterator[Tuple[str, pb2.TaskResult]]:
         del job_id
         deadline = time.monotonic() + max(0.1, float(timeout_sec))
@@ -2054,17 +2116,15 @@ class _TaskPoolSessionBase(TaskExecutionSession):
         while time.monotonic() < deadline:
             if effective_target > 0 and yielded >= effective_target:
                 return
-            buffered = self._iter_buffered_result_items(
-                task_ids=task_ids,
-                max_count=(effective_target - yielded if effective_target > 0 else 0),
-            )
-            for node_id, item in buffered:
-                self._mark_result_consumed(item.task_id)
+            any_result = False
+            for node_id, item in self._drain_buffered_results(task_ids, deferred_ids):
+                any_result = True
                 yielded += 1
                 yield node_id, item
                 if effective_target > 0 and yielded >= effective_target:
                     return
-            any_result = bool(buffered)
+            if deferred_ids and self._pending_result_count() <= len(deferred_ids):
+                return
             remaining_by_max = effective_target - yielded if effective_target > 0 else 0
             node_ids = list(self._pools)
             if node_ids:
@@ -2082,12 +2142,11 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                     break
                 if not self._can_accept_result_from_node(node_id):
                     continue
-                pool = self._pools[node_id]
                 per_pull_limit = max(1, int(limit or 100))
                 if remaining_by_max > 0:
                     per_pull_limit = max(1, min(per_pull_limit, remaining_by_max))
                 try:
-                    resp = pool.pull_results(limit=per_pull_limit, wait_ms=per_pull_wait_ms, cursor="")
+                    resp = self._pull_result_batch(node_id, limit=per_pull_limit, wait_ms=per_pull_wait_ms)
                 except Exception as exc:
                     if is_transport_timeout(exc):
                         continue
@@ -2097,24 +2156,20 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                 if not resp.results:
                     continue
                 any_result = True
-                for item in resp.results:
-                    normalized = str(item.task_id or "").strip()
-                    if not self._is_pending_task_id(normalized):
-                        continue
-                    if task_ids is not None and normalized not in task_ids:
-                        with self._result_state_lock:
+                # Commit the full batch to the session before yielding even one
+                # item. Closing or pausing the generator cannot lose its tail.
+                with self._result_state_lock:
+                    for item in resp.results:
+                        if self._is_pending_task_id_unlocked(item.task_id):
                             self._buffered_result_items.append((node_id, item))
-                        continue
-                    self._mark_result_consumed(item.task_id)
+                for source_id, item in self._drain_buffered_results(task_ids, deferred_ids):
                     yielded += 1
-                    yield node_id, item
+                    yield source_id, item
                     if effective_target > 0 and yielded >= effective_target:
                         return
                 if effective_target > 0:
                     remaining_by_max = effective_target - yielded
-                    if remaining_by_max <= 0:
-                        return
-            if self._pending_result_count() <= 0:
+            if self._pending_result_count() <= len(deferred_ids or ()):
                 return
             if not any_result:
                 delay = max(0.01, min(0.1, wait_ms / 1000.0 if wait_ms > 0 else 0.02))
@@ -2207,8 +2262,9 @@ class _TaskPoolSessionBase(TaskExecutionSession):
         wait_kwargs = {"wait_ms": wait_ms}
         if server_wait_ms is not None:
             wait_kwargs["server_wait_ms"] = server_wait_ms
-        return list(
-            self.iter_data(
+        collected: List[Tuple[str, Any]] = []
+        try:
+            for pair in self.iter_data(
                 max_count=max_count,
                 timeout_sec=timeout_sec,
                 limit=limit,
@@ -2216,8 +2272,13 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                 raise_on_error=raise_on_error,
                 task_ids=task_ids,
                 **wait_kwargs,
-            )
-        )
+            ):
+                collected.append(pair)
+        except Exception as exc:
+            # These receipts have already been committed by iter_data.
+            exc.partial_results = collected
+            raise
+        return collected
 
     def update_globals(self, values: Dict[str, object]) -> str:
         if self._closed:
@@ -2283,6 +2344,7 @@ class _TaskPoolSessionBase(TaskExecutionSession):
         task_ids: Optional[Set[str]] = None,
     ) -> Iterator[ExecutionItem]:
         self._assert_session_available("iter_items")
+        deferred_ids: Set[str] = set()
         for node_id, task_result in self._iter_raw_results(
             max_count=max_count,
             timeout_sec=timeout_sec,
@@ -2290,8 +2352,21 @@ class _TaskPoolSessionBase(TaskExecutionSession):
             limit=limit,
             job_id=job_id,
             task_ids=task_ids,
+            deferred_ids=deferred_ids,
         ):
-            yield self._task_result_to_item(node_id, task_result)
+            item = self._task_result_to_item(node_id, task_result)
+            if task_result.status == pb2.TASK_STATUS_SUCCEEDED and not item.ok:
+                # Skip this receipt for the rest of this iteration. A subsequent
+                # collect_data or collect_results can retrieve it without a new RPC.
+                deferred_ids.add(task_result.task_id)
+                with self._result_state_lock:
+                    if task_result.task_id in self._pending_task_ids:
+                        self._buffered_result_items.append((node_id, task_result))
+            else:
+                self._mark_result_consumed(task_result.task_id)
+                if not self._pending_result_count():
+                    self._ack_last_batches()
+            yield item
 
     def iter_items(
         self,
@@ -2557,13 +2632,9 @@ class _TaskPoolSessionBase(TaskExecutionSession):
         )
 
     def _collect_data_for_task_ids(self, task_ids: Set[str], *, timeout_sec: float = 600.0) -> List[Tuple[str, Any]]:
-        out: List[Tuple[str, Any]] = []
-        for node_id, item in self._iter_raw_results(max_count=len(task_ids), timeout_sec=timeout_sec, task_ids=set(task_ids)):
-            if int(item.status) != int(pb2.TASK_STATUS_SUCCEEDED):
-                error = item.error
-                raise RuntimeError(str(error.message or f"task failed: {item.task_id}"))
-            out.append((str(item.task_id), self._pools[node_id]._client.fetch_result_data(item)))  # noqa: SLF001
-        return out
+        return list(self.iter_data(
+            max_count=len(task_ids), timeout_sec=timeout_sec, task_ids=task_ids, raise_on_error=True,
+        ))
 
     def wait_for_results(
         self,
@@ -2682,6 +2753,9 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                 error.partial_results = data_items
                 raise error
         except Exception as exc:
+            # Earlier items were delivered successfully and will not be fetched again.
+            if isinstance(exc, RuntimeError):
+                exc.partial_results = data_items
             last_error = str(exc)
             reporter.emit(
                 phase="failed",
@@ -2872,6 +2946,8 @@ class _TaskPoolSessionBase(TaskExecutionSession):
             except Exception as exc:
                 if is_transport_timeout(exc):
                     raise TimeoutError(f"retry acknowledgement timed out on {target_node_id}; acceptance unknown") from exc
+                if is_interrupted_response(exc):
+                    raise RuntimeError(f"retry acknowledgement lost on {target_node_id}; acceptance unknown") from exc
                 last_error = repr(exc)
                 disabled_submit_nodes.add(target_node_id)
                 scheduler_failures[target_node_id] = last_error
@@ -2890,6 +2966,7 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                 node_id=target_node_id,
                 attempt=int(record.attempt or 0) + 1,
                 last_error=reason,
+                timeout_retry_count=record.timeout_retry_count,
             )
             inflight_by_node[target_node_id] = int(inflight_by_node.get(target_node_id, 0) or 0) + 1
             self._mark_pool_submit_success(target_node_id)
@@ -2981,6 +3058,8 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                 except Exception as exc:
                     if is_transport_timeout(exc):
                         raise TimeoutError(f"retry acknowledgement timed out on {target_node_id}; acceptance unknown") from exc
+                    if is_interrupted_response(exc):
+                        raise RuntimeError(f"retry acknowledgement lost on {target_node_id}; acceptance unknown") from exc
                     last_error = repr(exc)
                     disabled_submit_nodes.add(target_node_id)
                     scheduler_failures[target_node_id] = last_error
@@ -3027,31 +3106,31 @@ class _TaskPoolSessionBase(TaskExecutionSession):
             entries = grouped.get(node_id, [])
             if not entries:
                 continue
+            accepted_ids = set()
             try:
-                resp = self._submit_task_items_to_node(
-                    node_id,
-                    [item for _index, _payload, item in entries],
-                    job_id=job_id,
-                    timeout_sec=submit_timeout_sec,
-                )
+                for resp in self._submit_task_batches(
+                    node_id, [item for _, _, item in entries],
+                    job_id=job_id, timeout_sec=submit_timeout_sec,
+                ):
+                    accepted_ids.update(item.task_id.strip() for item in resp.accepted)
             except Exception as exc:
                 if is_transport_timeout(exc):
                     raise TimeoutError(f"submission acknowledgement timed out on {node_id}; acceptance unknown") from exc
+                if is_interrupted_response(exc):
+                    raise RuntimeError(f"submission acknowledgement lost on {node_id}; acceptance unknown") from exc
                 disabled_submit_nodes.add(node_id)
                 self._mark_pool_submit_failure(node_id, failure_kind=SUBMIT_FAILED, error=exc)
                 scheduler_failures[node_id] = self._format_pool_submit_failure(node_id, exc)
-                payload_buffer.requeue_front(entries)
-                continue
-            accepted_ids = {str(item.task_id) for item in resp.accepted if str(item.task_id).strip()}
-            if not accepted_ids:
-                self._mark_pool_submit_failure(
-                    node_id,
-                    failure_kind=SUBMIT_FAILED,
-                    error=RuntimeError("submit returned no accepted task ids"),
-                )
-                payload_buffer.requeue_front(entries)
-                continue
-            self._mark_pool_submit_success(node_id)
+            else:
+                if accepted_ids:
+                    self._mark_pool_submit_success(node_id)
+                else:
+                    self._mark_pool_submit_failure(
+                        node_id, failure_kind=SUBMIT_FAILED, error=RuntimeError("submit returned no accepted task ids"),
+                    )
+
+            # A later request can fail after earlier batches were confirmed.
+            # Keep polling the accepted prefix even if new submissions move elsewhere.
             accepted_count = 0
             rejected_entries: List[Tuple[int, Dict[str, object], pb2.TaskSubmitItem]] = []
             for entry in entries:
@@ -3108,6 +3187,7 @@ class _TaskPoolSessionBase(TaskExecutionSession):
         retry_backoff_ms: int,
         wait_ms: int = 0,
         submit_timeout_sec: Optional[float] = None,
+        undelivered: Optional[Dict[str, Tuple[str, pb2.TaskResult]]] = None,
     ) -> Tuple[List[ExecutionItem], Dict[str, int]]:
         completed_items: List[ExecutionItem] = []
         freed_by_node: Dict[str, int] = {}
@@ -3120,7 +3200,7 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                 continue
             pull_limit = max(1, inflight_by_node.get(node_id, 0))
             try:
-                resp = self._pools[node_id].pull_results(limit=pull_limit, wait_ms=per_pull_wait_ms, cursor="")
+                resp = self._pull_result_batch(node_id, limit=pull_limit, wait_ms=per_pull_wait_ms)
             except Exception as exc:
                 if is_transport_timeout(exc):
                     continue
@@ -3150,6 +3230,12 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                 normalized = str(result.task_id or "").strip()
                 if not self._is_pending_task_id(normalized):
                     continue
+                if result.status == pb2.TASK_STATUS_SUCCEEDED and undelivered is not None:
+                    # Keep the receipt until yield. Download only the item being requested.
+                    undelivered[normalized] = (node_id, result)
+                    item = ExecutionItem(ok=True, task_id=normalized)
+                else:
+                    item = self._task_result_to_item(node_id, result)
                 replay_record = self._take_replay_record(normalized)
                 self._mark_result_consumed(result.task_id)
                 inflight_by_node[node_id] = max(0, int(inflight_by_node.get(node_id, 0) or 0) - 1)
@@ -3196,8 +3282,8 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                 elif int(result.status) == int(pb2.TASK_STATUS_SUCCEEDED):
                     infra_failures_by_node.pop(node_id, None)
                     self._mark_pool_submit_success(node_id)
-                item = self._task_result_to_item(node_id, result)
-                index = int(task_index_by_id.get(normalized, -1))
+                index = replay_record.logical_index if replay_record is not None else task_index_by_id.get(normalized, -1)
+                task_index_by_id.pop(normalized, None)
                 completed_items.append(self._item_with_index(item, index=index, key=index if index >= 0 else normalized))
         return completed_items, freed_by_node
 
@@ -3249,7 +3335,6 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                 timeout_hint_sec=0,
                 priority=1,
             )
-            task_index_by_id[str(item.task_id)] = int(index)
             grouped.setdefault(node_id, []).append((int(index), payload, item))
         return self._submit_imap_entries_to_nodes(
             grouped,
@@ -3279,6 +3364,7 @@ class _TaskPoolSessionBase(TaskExecutionSession):
         raise_on_error: bool = True,
         max_infra_retries: int = 1,
         retry_on_result_timeout: bool = False,
+        cancel_event: Optional[threading.Event] = None,
         retry_backoff_ms: int = 0,
         node_window_factor: float = 2.0,
         progress: ProgressOption = False,
@@ -3287,6 +3373,13 @@ class _TaskPoolSessionBase(TaskExecutionSession):
         if self._closed:
             raise RuntimeError("task pool session is closed")
         self._enter_exclusive_mode("imap_unordered", require_clean=True)
+
+        def check_cancelled() -> None:
+            if cancel_event is not None and cancel_event.is_set():
+                self.cancel_job(reason="job queue cancel", job_id=self.job_id)
+                raise CancelledError()
+
+        undelivered: Dict[str, Tuple[str, pb2.TaskResult]] = {}
         completed = 0
         succeeded = 0
         failed = 0
@@ -3346,6 +3439,7 @@ class _TaskPoolSessionBase(TaskExecutionSession):
 
             max_pending = adaptive_controller.window if adaptive_controller is not None else max_pending
             initial_quota = {node_id: max_pending for node_id in node_ids}
+            check_cancelled()
             initial_submitted = self._fill_imap_from_quota(
                 initial_quota,
                 node_order=node_ids,
@@ -3385,9 +3479,15 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                 return
 
             while True:
+                check_cancelled()
                 yielded = 0
                 while ready_items and yielded < max_receive:
                     item = ready_items.popleft()
+                    receipt = undelivered.get(item.task_id)
+                    if receipt is not None:
+                        item = self._item_with_index(
+                            self._task_result_to_item(*receipt), index=item.index, key=item.key,
+                        )
                     completed += 1
                     if not item.ok:
                         failed += 1
@@ -3429,9 +3529,13 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                             submitted=submitted,
                             last_error=last_error,
                         )
+                        undelivered.pop(item.task_id.strip(), None)
                         yield item if return_items else (item.index, item.data)
                     yielded += 1
                 if yielded > 0:
+                    # Resume the idle timer only once this batch has been downloaded
+                    # and control has returned from the consumer.
+                    wait_deadline = time.monotonic() + max(0.1, result_timeout_sec)
                     continue
 
                 if payload_buffer.exhausted and not payload_buffer.has_retry and self._pending_result_count() <= 0:
@@ -3494,6 +3598,7 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                 poll_start_idx = (poll_start_idx + 1) % len(node_ids)
                 completed_items, freed_by_node = self._poll_imap_results_once(
                     ordered_node_ids=ordered_node_ids,
+                    undelivered=undelivered,
                     inflight_by_node=inflight_by_node,
                     disabled_submit_nodes=disabled_submit_nodes,
                     scheduler_failures=scheduler_failures,
@@ -3501,10 +3606,11 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                     task_index_by_id=task_index_by_id,
                     max_infra_retries=max_infra_retries,
                     retry_backoff_ms=retry_backoff_ms,
-                    wait_ms=wait_ms,
+                    wait_ms=min(wait_ms, 500) if cancel_event is not None else wait_ms,
                     submit_timeout_sec=submit_timeout_sec,
                 )
 
+                check_cancelled()
                 if completed_items:
                     ready_items.extend(completed_items)
                     if adaptive_controller is not None:
@@ -3546,7 +3652,6 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                                 submitted=submitted,
                                 last_error=last_error,
                             )
-                    wait_deadline = time.monotonic() + max(0.1, result_timeout_sec)
                     continue
 
                 if time.monotonic() >= wait_deadline:
@@ -3662,6 +3767,15 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                 )
             raise
         finally:
+            if undelivered:
+                # Cancellation clears pending state. Restore failed downloads and
+                # the unread batch tail without scheduling another computation.
+                with self._result_state_lock:
+                    for node_id, result in undelivered.values():
+                        self._pending_task_ids.add(result.task_id)
+                        self._buffered_result_items.append((node_id, result))
+            else:
+                self._ack_last_batches()
             self._exit_exclusive_mode("imap_unordered")
 
     def unordered(

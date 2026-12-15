@@ -576,6 +576,10 @@ def _call_once(meta: Dict[str, object], request: Dict[str, object], *, timeout_s
     return response
 
 
+class _CallOutcomeUnknown(RuntimeError):
+    """The service may have executed this request before the connection was lost."""
+
+
 def _stream_once(meta: Dict[str, object], request: Dict[str, object], *, timeout_sec: float = 5.0):
     address = str(meta.get("address", "") or "")
     family = str(meta.get("family", "") or "")
@@ -593,6 +597,10 @@ def _stream_once(meta: Dict[str, object], request: Dict[str, object], *, timeout
             yield event
             if str(event.get("event", "") or "") == "done":
                 return
+    except TimeoutError:
+        raise
+    except (EOFError, OSError) as exc:
+        raise _CallOutcomeUnknown("local service stream interrupted; execution outcome unknown") from exc
     finally:
         conn.close()
 
@@ -866,17 +874,26 @@ class LocalServiceClient:
     def _request_via_connection(self, conn: Any, message: memoryview, *, timeout_sec: float) -> Dict[str, object]:
         deadline = time.monotonic() + timeout_sec
         conn.send_bytes(message)
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or not conn.poll(remaining):
-            raise TimeoutError("local service IPC request timed out")
-        response = conn.recv()
-        if not isinstance(response, dict):
-            raise RuntimeError(f"invalid local service IPC response: {type(response).__name__}")
-        return response
+        try:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not conn.poll(remaining):
+                raise TimeoutError("local service IPC request timed out")
+            response = conn.recv()
+            if not isinstance(response, dict):
+                raise RuntimeError(f"invalid local service IPC response: {type(response).__name__}")
+            return response
+        except TimeoutError:
+            raise
+        except Exception as exc:
+            raise _CallOutcomeUnknown("local service response lost after send; execution outcome unknown") from exc
 
     def _request(self, action: str, **kwargs: object) -> Dict[str, object]:
-        message = ForkingPickler.dumps({"action": action, **kwargs})
-        deadline = time.monotonic() + max(0.1, float(kwargs.get("timeout_sec", self.timeout_sec)))
+        timeout = max(0.1, float(kwargs.get("timeout_sec", self.timeout_sec)))
+        with ForkingPickler.dumps({"action": action, **kwargs}) as message:
+            return self._send_and_receive(message, timeout)
+
+    def _send_and_receive(self, message: memoryview, timeout: float) -> Dict[str, object]:
+        deadline = time.monotonic() + timeout
         first_exc: Optional[BaseException] = None
         while True:
             try:
@@ -886,7 +903,7 @@ class LocalServiceClient:
                     raise TimeoutError("local service IPC request timed out")
                 response = self._request_via_connection(conn, message, timeout_sec=remaining)
                 break
-            except TimeoutError:
+            except (TimeoutError, _CallOutcomeUnknown):
                 self._close_thread_conn(threading.get_ident())
                 raise
             except Exception as exc:
@@ -994,7 +1011,7 @@ class LocalServiceClient:
         }
         try:
             yield from _stream_once(self._meta, request, timeout_sec=float(request["timeout_sec"]))
-        except TimeoutError:
+        except (TimeoutError, _CallOutcomeUnknown):
             raise
         except Exception as first_exc:
             previous_meta = dict(self._meta)
@@ -1017,7 +1034,7 @@ class LocalServiceClient:
                 ) from first_exc
             try:
                 yield from _stream_once(self._meta, request, timeout_sec=float(request["timeout_sec"]))
-            except TimeoutError:
+            except (TimeoutError, _CallOutcomeUnknown):
                 raise
             except Exception as second_exc:
                 if _local_service_stale_reason(self._meta):
@@ -1049,9 +1066,6 @@ class LocalServiceClient:
         return _resolve_single_data_ref(ref, object_dir=object_dir)
 
     def download_result_to_file(self, response_or_data: object, *, target_path: str):
-        from dataclasses import replace
-        from pycloud_parallel.controlplane.result_download import write_download
-
         ref = maybe_data_ref(response_or_data)
         if ref is None and isinstance(response_or_data, dict):
             ref = maybe_data_ref(response_or_data.get("data"))
@@ -1068,9 +1082,7 @@ class LocalServiceClient:
         root = self._meta.get("object_dir")
         if not root:
             raise ValueError("local service has no object directory")
-        source = _resolve_single_data_ref(replace(ref, materialize_as="path"), object_dir=root)
-        with source.open("rb") as fp:
-            return write_download(fp, target_path, object_id=ref.object_id, size_bytes=ref.size_bytes)
+        return _resolve_single_data_ref(ref, object_dir=root, target_path=Path(target_path))
 
 
 def start_local_service_ipc(*, node: Any, service_name: str) -> LocalServiceIpcServer:

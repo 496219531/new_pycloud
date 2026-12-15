@@ -11,7 +11,7 @@ import threading
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
 from urllib.parse import urlparse
 
 from pycloud_parallel.data.ref import DataRef, coerce_data_ref
@@ -101,6 +101,8 @@ class InfoCenterState:
         self._profiles: Dict[str, NodeProfile] = {}
         self._profiles_path = Path(profiles_path).expanduser().resolve() if profiles_path else None
         self._data_refs: Dict[str, DataRegistryEntry] = {}
+        self._expired_job_refs: List[DataRegistryEntry] = []
+        self._registering_job_refs: set[str] = set()
         self._load_profiles()
 
     def _node_is_stale_locked(self, state: NodeState, *, now: Optional[datetime] = None) -> bool:
@@ -449,7 +451,18 @@ class InfoCenterState:
         current_time = now or utc_now()
         expired = [ref_id for ref_id, entry in self._data_refs.items() if self._data_ref_is_expired_locked(entry, now=current_time)]
         for ref_id in expired:
-            self._data_refs.pop(ref_id, None)
+            self._expire_ref_locked(ref_id)
+
+    def _expire_ref_locked(self, ref_id: str) -> None:
+        entry = self._data_refs.pop(ref_id, None)
+        if entry is not None and ref_id.startswith(("job-result-", "job-input-")):
+            self._expired_job_refs.append(entry)
+
+    def take_expired_job_refs(self) -> List[DataRegistryEntry]:
+        with self._lock:
+            self._prune_expired_data_refs_locked()
+            expired, self._expired_job_refs = self._expired_job_refs, []
+            return expired
 
     def _prune_replaced_nodes_locked(
         self,
@@ -784,6 +797,7 @@ class InfoCenterState:
         locator_kind: str = "",
         locator_token: str = "",
         replicas: Optional[Sequence[Dict[str, object]]] = None,
+        pin_job_ref: Optional[Callable[[DataRegistryEntry], None]] = None,
     ) -> DataRegistryEntry:
         data_ref = ref if isinstance(ref, DataRef) else coerce_data_ref(ref)
         now = utc_now()
@@ -814,37 +828,35 @@ class InfoCenterState:
             last_at=now,
             ttl_sec=max(1, int(ttl_sec or 3600)),
         )
+        if pin_job_ref is not None and entry.ref_id.startswith(("job-input-", "job-result-")):
+            # Reserve the lease ID, but keep it invisible until storage confirms
+            # the pin. Other registry operations may proceed during node I/O.
+            with self._lock:
+                if entry.ref_id in self._registering_job_refs:
+                    raise ValueError("job reference registration in progress")
+                existing = self._data_refs.get(entry.ref_id)
+                if existing is not None:
+                    if (existing.storage_id, existing.control_addr, existing.replicas) != (
+                        entry.storage_id, entry.control_addr, entry.replicas
+                    ):
+                        raise ValueError("job reference already registered for different storage")
+                    return existing
+                self._registering_job_refs.add(entry.ref_id)
+            try:
+                pin_job_ref(entry)
+                with self._lock:
+                    entry = replace(entry, last_at=utc_now())
+                    self._data_refs[entry.ref_id] = entry
+                return entry
+            finally:
+                with self._lock:
+                    self._registering_job_refs.discard(entry.ref_id)
+
         with self._lock:
-            instance_ids = [
-                str(entry.node_instance_id or "").strip(),
-                *[
-                    str(item.get("node_instance_id", "") or "").strip()
-                    for item in entry.replicas
-                    if str(item.get("node_instance_id", "") or "").strip()
-                ],
-            ]
-            del instance_ids
             self._prune_expired_data_refs_locked(now=now)
             existing = self._data_refs.get(entry.ref_id)
             if existing is not None:
-                entry = DataRegistryEntry(
-                    ref_id=entry.ref_id,
-                    storage_id=entry.storage_id,
-                    logical_type=entry.logical_type,
-                    format=entry.format,
-                    size_bytes=entry.size_bytes,
-                    materialize_as=entry.materialize_as,
-                    locator_kind=entry.locator_kind,
-                    locator_token=entry.locator_token,
-                    consume_on_read=entry.consume_on_read,
-                    node_id=entry.node_id,
-                    node_instance_id=entry.node_instance_id,
-                    control_addr=entry.control_addr,
-                    replicas=entry.replicas,
-                    created_at=existing.created_at,
-                    last_at=now,
-                    ttl_sec=max(1, int(ttl_sec or existing.ttl_sec or 3600)),
-                )
+                entry = replace(entry, created_at=existing.created_at, ttl_sec=max(1, int(ttl_sec or existing.ttl_sec or 3600)))
             self._data_refs[entry.ref_id] = entry
         return entry
 
@@ -868,18 +880,18 @@ class InfoCenterState:
             now = utc_now()
             entry = self._data_refs.get(normalized)
             if entry is None or self._data_ref_is_expired_locked(entry, now=now):
-                self._data_refs.pop(normalized, None)
+                self._expire_ref_locked(normalized)
                 raise KeyError("data ref not found")
             updated = replace(entry, last_at=now)
             self._data_refs[normalized] = updated
         return updated
 
-    def release_data_ref_record(self, ref_id: str) -> bool:
-        normalized_ref_id = str(ref_id or "").strip()
-        if not normalized_ref_id:
-            return False
+    def pop_data_ref_record(self, ref_id: str) -> Optional[DataRegistryEntry]:
         with self._lock:
-            return self._data_refs.pop(normalized_ref_id, None) is not None
+            return self._data_refs.pop(str(ref_id or "").strip(), None)
+
+    def release_data_ref_record(self, ref_id: str) -> bool:
+        return self.pop_data_ref_record(ref_id) is not None
 
     def list_data_ref_records(
         self,

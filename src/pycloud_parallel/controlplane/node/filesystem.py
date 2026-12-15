@@ -571,15 +571,23 @@ def touch_code_last_at(base_dir: Path, *, code_version: str) -> None:
     _replace_metadata_file_with_retry(tmp_name, meta_path)
 
 
-def _atomic_write_json(path: Path, payload: Dict[str, Any], *, prefix: str = ".meta-") -> None:
+def _atomic_write_json(
+    path: Path, payload: Dict[str, Any], *, prefix: str = ".meta-", sync: bool = False,
+) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     data = _stable_json_bytes(payload)
     fd, tmp_name = tempfile.mkstemp(prefix=prefix, suffix=".tmp", dir=str(path.parent))
     try:
-        os.write(fd, data)
-    finally:
-        os.close(fd)
-    _replace_metadata_file_with_retry(tmp_name, path)
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            if sync:
+                stream.flush()
+                os.fsync(stream.fileno())
+        _replace_metadata_file_with_retry(tmp_name, path)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
 
 
 def _write_managed_globals_current(scope_dir: Path, *, globals_digest: str) -> None:

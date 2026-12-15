@@ -14,6 +14,7 @@ import re
 import sys
 import tempfile
 import threading
+import uuid
 import time
 from dataclasses import dataclass, replace
 from datetime import date, datetime, time as dt_time, timedelta
@@ -1169,7 +1170,7 @@ def _stage_job_value_as_data_ref(
         if isinstance(value, str) and not Path(value).expanduser().exists():
             object_ref = _upload_text_data_via_clients(clients, value)
             staged_ref = DataRef(
-                ref_id=object_ref.object_id,
+                ref_id=f"job-input-{uuid.uuid4().hex}",
                 storage_id=object_ref.object_id,
                 logical_type="text",
                 format="txt",
@@ -1187,7 +1188,7 @@ def _stage_job_value_as_data_ref(
                 default_serialization_mode=serialization_mode,
             )
             staged_ref = DataRef(
-                ref_id=object_ref.object_id,
+                ref_id=f"job-input-{uuid.uuid4().hex}",
                 storage_id=object_ref.object_id,
                 logical_type="",
                 format=object_ref.format,

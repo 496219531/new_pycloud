@@ -7,7 +7,7 @@ import tempfile
 import zipfile
 from pathlib import Path
 
-from pycloud_parallel.controlplane.config import validate_object_size_bytes
+from pycloud_parallel.controlplane.config import validate_bytes_materialize_size, validate_object_size_bytes
 from pycloud_parallel.controlplane.object_file_source import (
     write_dataframe_bundle_file, write_ndarray_file, write_series_bundle_file,
 )
@@ -114,6 +114,10 @@ def load_result_bundle(path: Path):
                 container = [json.load(fp)]
             with archive.open("parts.json") as fp:
                 parts = json.load(fp)
+            # Apply the same in-memory ceiling to the aggregate binary payload
+            # before extracting any member. File-only downloads bypass decoding.
+            binary_size = sum(archive.getinfo(str(i)).file_size for i, (_, kind) in enumerate(parts) if kind == "bytes")
+            validate_bytes_materialize_size(binary_size, context="result bundle bytes")
             for i, (location, kind) in enumerate(parts):
                 parent = container
                 keys = [0, *location]

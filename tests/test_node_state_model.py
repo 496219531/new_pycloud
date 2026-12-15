@@ -2750,7 +2750,7 @@ def test_object_ref_resolution_restores_dataframe_bundle_on_node(tmp_path):
     )
     source = _serialize_data_for_object_ref(frame)
     _kind, fmt, blob = source.materialize_as, source.format, _object_upload_source_blob(source)
-    object_id = "sha256:" + "d" * 64
+    object_id = "sha256:" + hashlib.sha256(blob).hexdigest()
     path = object_storage_path(tmp_path, object_id=object_id, fmt=fmt)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(blob)
@@ -2790,7 +2790,7 @@ def test_data_ref_resolution_restores_dataframe_bundle_on_node(tmp_path):
     )
     source = _serialize_data_for_object_ref(frame)
     _kind, fmt, blob = source.materialize_as, source.format, _object_upload_source_blob(source)
-    object_id = "sha256:" + "e" * 64
+    object_id = "sha256:" + hashlib.sha256(blob).hexdigest()
     path = object_storage_path(tmp_path, object_id=object_id, fmt=fmt)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(blob)

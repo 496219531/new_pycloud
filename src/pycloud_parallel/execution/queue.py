@@ -518,6 +518,7 @@ class QueueServiceClient:
         self,
         *,
         source: Any = None,
+        job_id: str = "",
         artifact: Optional[Any] = None,
         deps: Optional[Any] = None,
         job_payload: Optional[Dict[str, object]] = None,
@@ -559,6 +560,8 @@ class QueueServiceClient:
             handle_result_callable=handle_result_callable,
             finalize_callable=finalize_callable,
         )
+        if str(job_id or "").strip():
+            payload["job_id"] = str(job_id).strip()
         if submit_timeout_sec is not None:
             payload["submit_timeout_sec"] = submit_timeout_sec
         if result_timeout_sec is not None:

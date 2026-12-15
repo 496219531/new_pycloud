@@ -616,6 +616,7 @@ def test_upload_object_from_file_segment_path_avoids_server_side_read_bytes(tmp_
 
 def test_http_object_download_to_file_streams_chunks(tmp_path, monkeypatch):
     blob = b"streamed-object" * 10000
+    monkeypatch.setattr("pycloud_parallel.controlplane.result_download.OBJECT_CHUNK_SIZE_BYTES", 16384)
     reads = []
 
     class FakeResponse:
@@ -642,12 +643,12 @@ def test_http_object_download_to_file_streams_chunks(tmp_path, monkeypatch):
 
     output = tmp_path / "streamed.bin"
     with HttpNodeObjectClient("127.0.0.1:50061", timeout_sec=10.0) as client:
-        path = client.download_object_to_file(object_id="sha256:" + ("3" * 64), target_path=str(output))
+        path = client.download_object_to_file(object_id="sha256:" + hashlib.sha256(blob).hexdigest(), target_path=str(output))
 
     assert Path(path) == output
     assert output.read_bytes() == blob
-    assert reads
-    assert all(size > 0 for size in reads)
+    assert len(reads) > 2
+    assert all(0 < size <= 16384 for size in reads)
 
 
 def test_http_object_checksum_mismatch_errors(tmp_path):

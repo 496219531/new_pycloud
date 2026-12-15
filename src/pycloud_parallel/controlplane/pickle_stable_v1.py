@@ -232,6 +232,14 @@ def _decode_dataframe_v1(payload):
 
 
 def normalize_for_pickle_stable(obj: Any) -> Any:
+    if obj is None or isinstance(obj, (str, bytes, int, float, bool)):
+        return obj
+    if isinstance(obj, dict):
+        return {key: normalize_for_pickle_stable(value) for key, value in obj.items()}
+    if isinstance(obj, list):
+        return [normalize_for_pickle_stable(value) for value in obj]
+    if isinstance(obj, tuple):
+        return tuple(normalize_for_pickle_stable(value) for value in obj)
     try:
         import numpy as np
         import pandas as pd
@@ -251,12 +259,6 @@ def normalize_for_pickle_stable(obj: Any) -> Any:
             }
     if np is not None and isinstance(obj, np.ndarray):
         return _encode_ndarray_v1(obj)
-    if isinstance(obj, dict):
-        return {key: normalize_for_pickle_stable(value) for key, value in obj.items()}
-    if isinstance(obj, list):
-        return [normalize_for_pickle_stable(value) for value in obj]
-    if isinstance(obj, tuple):
-        return tuple(normalize_for_pickle_stable(value) for value in obj)
     return obj
 
 

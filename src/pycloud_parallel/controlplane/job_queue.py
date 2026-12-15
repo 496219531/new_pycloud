@@ -8,17 +8,18 @@ import importlib
 import json
 import os
 import logging
+import pickle
 import shutil
 import sys
 import threading
 import time
 import warnings
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import tempfile
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import CancelledError, ThreadPoolExecutor
 import math
 from typing import Any, Dict, Iterator, List, Optional, Sequence
 
@@ -558,6 +559,61 @@ def _uses_job_hooks(payload: Dict[str, object]) -> bool:
     )
 
 
+def _submission_digest(payload: Dict[str, object]) -> str:
+    """Identify code by its content and job inputs independently of staging leases."""
+    digest = hashlib.sha256()
+
+    def header(tag: bytes, count: int) -> None:
+        digest.update(tag)
+        digest.update(count.to_bytes(8, "big"))
+
+    def add(value: object) -> None:
+        # Frame each value separately. A pickle memo shared by the whole request
+        # would encode whether two equal parameters were the same Python object.
+        ref = maybe_data_ref(value) if isinstance(value, (DataRef, dict)) else None
+        if ref is not None:
+            if ref.ref_id.startswith("job-input-"):
+                digest.update(b"I")
+                add((ref.storage_id, ref.format, ref.materialize_as))
+            else:
+                digest.update(b"R")
+                add(next(iter(ref.to_payload().values())))
+        elif isinstance(value, dict):
+            header(b"D", len(value))
+            for key in sorted(value, key=lambda item: pickle.dumps(item, protocol=4)):
+                add(key)
+                add(value[key])
+        elif isinstance(value, (list, tuple)):
+            header(b"L" if isinstance(value, list) else b"T", len(value))
+            for item in value:
+                add(item)
+        elif isinstance(value, bytes):
+            header(b"B", len(value))
+            digest.update(value)
+        else:
+            if type(value).__module__.split(".")[0] in {"pandas", "numpy"}:
+                from pycloud_parallel.controlplane.pickle_stable_v1 import normalize_for_pickle_stable
+
+                normalized = normalize_for_pickle_stable(value)
+                if normalized is not value:
+                    digest.update(b"N")
+                    add(normalized)
+                    return
+            raw = pickle.dumps(value, protocol=4)
+            header(b"P", len(raw))
+            digest.update(raw)
+
+    fields = dict(payload)
+    code_ref = maybe_data_ref(fields.get("blob_ref"))
+    if code_ref is not None and code_ref.storage_id.startswith("sha256:") and not fields.get("blob_b64"):
+        digest.update(b"C")
+        add((code_ref.storage_id, code_ref.format))
+        fields.pop("blob_ref")
+        fields.pop("blob_control_addr", None)
+    add(fields)
+    return digest.hexdigest()
+
+
 def _auth_token_digest(token: str) -> str:
     normalized = str(token or "").strip()
     if not normalized:
@@ -643,6 +699,8 @@ class JobState:
     results: List[Dict[str, object]] = field(default_factory=list)
     final_result: object = None
     enqueue_seq: int = 0
+    submission_digest: str = ""
+    cancel_event: threading.Event = field(default_factory=threading.Event, repr=False, compare=False)
     owner_token_digest: str = ""
     owner_token_expires_at: Optional[datetime] = None
     staged_ref_ids: List[str] = field(default_factory=list)
@@ -694,6 +752,10 @@ class JobState:
         }
 
 
+class JobConflictError(ValueError):
+    """The requested job or input lease conflicts with existing state."""
+
+
 class JobQueueManager:
     def __init__(
         self,
@@ -712,6 +774,10 @@ class JobQueueManager:
         self._current_executor: Any = None
         self._shared_pool: Optional[_SharedPoolState] = None
         self.result_object_dir: Optional[Path] = None
+        self._pending_releases: set[str] = set()
+        self._releasing_refs: set[str] = set()
+        self._input_users: Dict[str, int] = {}
+        self._local_results: Dict[str, Path] = {}
         self._controlplane_target = ""
         self._stop = False
         self._started = False
@@ -866,6 +932,7 @@ class JobQueueManager:
                 state = self._jobs.get(self._running_job_id)
                 if state is not None:
                     state.cancel_requested = True
+                    state.cancel_event.set()
             self._cv.notify_all()
         self._ref_stop.set()
         if self._ref_thread is not None:
@@ -878,13 +945,15 @@ class JobQueueManager:
             executor = self._current_executor
             shared_executor = self._shared_pool.executor if self._shared_pool is not None else None
             self._shared_pool = None
-            release_states = [state for state in self._jobs.values() if state.staged_ref_ids]
+            release_states = list(self._jobs.values())
         self._submit_executor_close(executor)
         if shared_executor is not None and shared_executor is not executor:
             self._submit_executor_close(shared_executor)
         for state in release_states:
             self._release_job_refs(state)
-        _shutdown_executor(self._maintenance_executor, wait=True, cancel_futures=True)
+            self._release_result_refs(state)
+        _shutdown_executor(self._maintenance_executor, wait=True, cancel_futures=False)
+        self._retry_releases()
 
     def _resolve_requested_task_mode(self, payload: Dict[str, object]) -> str:
         requested_mode = str(payload.get("task_serialization_mode", "") or "").strip()
@@ -1302,8 +1371,12 @@ class JobQueueManager:
                     raise ValueError(f"{field_name} must be finite and positive")
         if "retry_on_result_timeout" in normalized_payload and not isinstance(normalized_payload["retry_on_result_timeout"], bool):
             raise ValueError("retry_on_result_timeout must be a boolean")
+        if "staging_ttl_sec" in normalized_payload:
+            normalized_payload["staging_ttl_sec"] = int(normalized_payload["staging_ttl_sec"] or 0)
         _validate_delayed_resolve_refs(normalized_payload)
-        job_id = str(normalized_payload.get("job_id", "") or "").strip() or f"jobq-{uuid.uuid4().hex}"
+        explicit_id = str(normalized_payload.get("job_id", "") or "").strip()
+        digest = _submission_digest(normalized_payload) if explicit_id else ""
+        job_id = explicit_id or f"jobq-{uuid.uuid4().hex}"
         client_id = str(normalized_payload.get("client_id", "") or "").strip() or f"job-client-{uuid.uuid4().hex[:8]}"
         priority = max(0, int(normalized_payload.get("priority", 0) or 0))
         owner_token_digest = _auth_token_digest(auth_token)
@@ -1312,6 +1385,22 @@ class JobQueueManager:
         staged_ref_ids = _collect_payload_data_ref_ids(normalized_payload)
         executor_to_close = None
         with self._cv:
+            existing = self._jobs.get(job_id)
+            if existing is not None:
+                # A replay can bring fresh staging leases for identical content.
+                self._pending_releases.update(
+                    ref_id for ref_id in staged_ref_ids
+                    if ref_id.startswith("job-input-") and ref_id not in self._input_users
+                )
+                if existing.owner_token_digest != owner_token_digest or existing.submission_digest != digest:
+                    raise JobConflictError("job_id already exists with different owner or payload")
+                # If staging moved, a queued job must use the newly confirmed location.
+                if existing.status == "WAITING" and normalized_payload.get("blob_control_addr"):
+                    existing.payload["blob_ref"] = normalized_payload.get("blob_ref")
+                    existing.payload["blob_control_addr"] = normalized_payload["blob_control_addr"]
+                return existing
+            if any(ref in self._releasing_refs or ref in self._pending_releases for ref in staged_ref_ids):
+                raise JobConflictError("input reference is being released, stage the input again with a new ref_id")
             executor_to_close = self._detach_stale_running_locked()
             self._enqueue_seq += 1
             enqueue_seq = self._enqueue_seq
@@ -1326,6 +1415,7 @@ class JobQueueManager:
                 entry_callable=str(normalized_payload.get("entry_callable", "") or "run").strip() or "run",
                 payload=dict(normalized_payload),
                 enqueue_seq=enqueue_seq,
+                submission_digest=digest,
                 owner_token_digest=owner_token_digest,
                 owner_token_expires_at=owner_token_expires_at,
                 staged_ref_ids=staged_ref_ids,
@@ -1334,9 +1424,9 @@ class JobQueueManager:
             )
             state.error_preview = ""
             state.final_result_preview = ""
-            if job_id in self._jobs:
-                self._remove_waiting_job_locked(job_id)
             self._jobs[job_id] = state
+            for ref_id in staged_ref_ids:
+                self._input_users[ref_id] = self._input_users.get(ref_id, 0) + 1
             state._timing_marks["submitted_at_monotonic"] = time.monotonic()
             self._insert_waiting_job_locked(state)
             self._invalidate_summary_locked()
@@ -1470,16 +1560,13 @@ class JobQueueManager:
                 self._refresh_job_previews_locked(normalized)
                 self._remove_waiting_job_locked(state.job_id)
                 self._invalidate_summary_locked()
-                release_state = JobState(**{**state.__dict__})
+                release_state = state
             elif state.status == "RUNNING":
                 state.cancel_requested = True
                 self._invalidate_summary_locked()
-                executor = self._current_executor
-                if executor is not None and getattr(executor, "job_id", "") == state.job_id:
-                    try:
-                        executor.cancel_job(reason="job queue cancel", job_id=state.job_id)
-                    except Exception:
-                        pass
+                # The imap owner is the only thread allowed to mutate its pending tasks.
+                state.cancel_event.set()
+                self._cv.notify_all()
                 return state
             else:
                 return state
@@ -1566,6 +1653,8 @@ class JobQueueManager:
         now = utc_now()
         expired = []
         for job_id, state in self._jobs.items():
+            if job_id == self._running_job_id:
+                continue
             if state.status not in ("SUCCEEDED", "FAILED", "CANCELLED"):
                 continue
             finished_at = state.finished_at or state.submitted_at
@@ -1618,7 +1707,7 @@ class JobQueueManager:
         snapshot = [str(ref_id).strip() for ref_id in list(ref_ids or ()) if str(ref_id).strip()]
         if not self._controlplane_target or not snapshot:
             return
-        client = DataRegistryClient(self._controlplane_target, timeout_sec=5.0)
+        client = DataRegistryClient(self._controlplane_target, timeout_sec=5.0, infocenter_token=os.getenv("PYCLOUD_INFOCENTER_TOKEN", ""))
         all_touched = True
         for ref_id in snapshot:
             if self._ref_stop.is_set():
@@ -1635,39 +1724,90 @@ class JobQueueManager:
                     if invalidate_summary:
                         self._invalidate_summary_locked()
 
-    def _release_refs_for_job(
-        self,
-        *,
-        job_id: str,
-        ref_ids: Sequence[str],
-        invalidate_summary: bool,
-    ) -> None:
-        snapshot = [str(ref_id).strip() for ref_id in list(ref_ids or ()) if str(ref_id).strip()]
-        if not self._controlplane_target or not snapshot:
+    def _release_ids(self, ref_ids: Sequence[str]) -> None:
+        if not ref_ids:
             return
-        client = DataRegistryClient(self._controlplane_target, timeout_sec=5.0)
-        for ref_id in snapshot:
-            with contextlib.suppress(Exception):
-                client.release(ref_id)
+        for ref_id in ref_ids:
+            # A submit can reacquire a lease between dropping its last user and
+            # starting this RPC. Reserve the lease under the same lock as submit.
+            with self._lock:
+                if ref_id in self._input_users or ref_id in self._releasing_refs:
+                    continue
+                self._pending_releases.discard(ref_id)
+                self._releasing_refs.add(ref_id)
+            try:
+                if self._controlplane_target in ("", "local"):
+                    with self._lock:
+                        directory = self._local_results.get(ref_id)
+                    if directory is not None:
+                        with contextlib.suppress(FileNotFoundError):
+                            shutil.rmtree(directory)
+                        with self._lock:
+                            self._local_results.pop(ref_id, None)
+                else:
+                    registry = DataRegistryClient(
+                        self._controlplane_target, timeout_sec=5.0,
+                        infocenter_token=os.getenv("PYCLOUD_INFOCENTER_TOKEN", ""),
+                    )
+                    registry.release(ref_id)
+            except Exception:
+                with self._lock:
+                    self._pending_releases.add(ref_id)
+                logger.warning("job reference release deferred ref_id=%s", ref_id, exc_info=True)
+            finally:
+                with self._lock:
+                    self._releasing_refs.discard(ref_id)
+
+    def _retry_releases(self) -> None:
         with self._lock:
-            current = self._jobs.get(str(job_id or "").strip())
-            if current is not None:
-                current.staged_ref_ids = [ref_id for ref_id in current.staged_ref_ids if ref_id not in snapshot]
-                if invalidate_summary:
-                    self._invalidate_summary_locked()
+            # A timeout leaves the remote outcome unknown. Keep the lease
+            # reserved until its retry takes ownership under the same lock.
+            pending = list(self._pending_releases)
+        self._release_ids(pending)
+
+    def _release_result_refs(self, state: JobState) -> None:
+        refs = [ref.ref_id for ref in state.result_chunks]
+        if state.final_result_ref is not None:
+            refs.append(state.final_result_ref.ref_id)
+        self._release_ids(refs)
+
+    def _release_job_refs(self, state: JobState) -> None:
+        with self._lock:
+            if not state.staged_ref_ids:
+                return
+            # Legacy clients and explicitly supplied DataRefs can share a lease.
+            release = []
+            for ref_id in state.staged_ref_ids:
+                users = self._input_users.get(ref_id, 1)
+                if users > 1:
+                    self._input_users[ref_id] = users - 1
+                else:
+                    self._input_users.pop(ref_id, None)
+                    release.append(ref_id)
+            state.staged_ref_ids = []
+            self._invalidate_summary_locked()
+        self._release_ids(release)
+
+    def _release_expired_job(self, state: JobState) -> None:
+        self._release_job_refs(state)
+        self._release_result_refs(state)
 
     def _touch_job_refs_snapshot(self, *, job_id: str, ref_ids: Sequence[str]) -> None:
         self._touch_refs_for_job(job_id=job_id, ref_ids=ref_ids, invalidate_summary=False)
 
-    def _release_job_refs(self, state: JobState) -> None:
-        job_id, ref_ids = self._job_ref_snapshot(state)
-        self._release_refs_for_job(job_id=job_id, ref_ids=ref_ids, invalidate_summary=True)
-
-    def _release_job_refs_snapshot(self, *, job_id: str, ref_ids: Sequence[str]) -> None:
-        self._release_refs_for_job(job_id=job_id, ref_ids=ref_ids, invalidate_summary=False)
-
     def _renew_job_refs(self) -> None:
+        maintenance_at = time.monotonic() + 5
+        retry = None
         while not self._ref_stop.wait(0.25):
+            if time.monotonic() >= maintenance_at:
+                with self._lock:
+                    expired_jobs = self._cleanup_jobs_locked()
+                    pending = bool(self._pending_releases)
+                for expired in expired_jobs:
+                    self._maintenance_executor.submit(self._release_expired_job, expired)
+                if pending and (retry is None or retry.done()):
+                    retry = self._maintenance_executor.submit(self._retry_releases)
+                maintenance_at = time.monotonic() + 5
             with self._lock:
                 snapshots = [
                     self._job_ref_snapshot(state)
@@ -1680,7 +1820,6 @@ class JobQueueManager:
 
     def _loop(self) -> None:
         while True:
-            refs_to_release: List[tuple[str, List[str]]] = []
             next_job: Optional[JobState] = None
             shared_pool_to_close: Any = None
             with self._cv:
@@ -1697,11 +1836,6 @@ class JobQueueManager:
                     self._cv.wait(timeout=0.1)
                 if self._stop:
                     return
-                refs_to_release = [
-                    (state.job_id, list(state.staged_ref_ids))
-                    for state in self._cleanup_jobs_locked()
-                    if state.staged_ref_ids
-                ]
                 next_job = self._pick_next_job_locked()
                 if next_job is None:
                     if not self._running_job_id and self._shared_pool_idle_expired_locked(now=utc_now()):
@@ -1732,29 +1866,45 @@ class JobQueueManager:
                         next_job.entry_module,
                         str(next_job.payload.get("job_mode", "") or ""),
                     )
-            for job_id, ref_ids in refs_to_release:
-                self._maintenance_executor.submit(self._release_job_refs_snapshot, job_id=job_id, ref_ids=ref_ids)
             self._submit_executor_close(shared_pool_to_close)
             if next_job is None:
                 continue
-            self._run_job(next_job.job_id)
-            terminal_state = self.get_job(next_job.job_id)
-            if terminal_state is not None and terminal_state.status in {"SUCCEEDED", "FAILED", "CANCELLED"}:
-                logger.info(
-                    "[JobQueue] terminal job_id=%s status=%s results=%d error=%s",
-                    terminal_state.job_id,
-                    terminal_state.status,
-                    terminal_state.timing.get("result_count", len(terminal_state.results)),
-                    _preview_job_value(terminal_state.error),
-                )
-                self._release_job_refs(terminal_state)
-            with self._cv:
-                if self._shared_pool is not None:
-                    self._shared_pool.last_used_at = utc_now()
-                self._running_job_id = ""
-                self._current_executor = None
-                self._invalidate_summary_locked()
-                self._cv.notify_all()
+            cancelled_pool = None
+            try:
+                self._run_job(next_job.job_id)
+            except Exception as exc:
+                logger.exception("job dispatch failed job_id=%s", next_job.job_id)
+                with self._lock:
+                    if next_job.status == "RUNNING":
+                        self._finish_interrupted_job_locked(next_job, exc)
+            finally:
+                with self._cv:
+                    if next_job.cancel_requested and self._shared_pool is not None:
+                        # Node cancellation marks running work. Retire this pool so
+                        # unfinished workers cannot carry over into the next job.
+                        if getattr(self._shared_pool.executor, "job_id", "") == next_job.job_id:
+                            cancelled_pool = self._close_shared_pool_locked()
+                    if self._shared_pool is not None:
+                        self._shared_pool.last_used_at = utc_now()
+                    self._running_job_id = ""
+                    self._current_executor = None
+                    self._invalidate_summary_locked()
+                    self._cv.notify_all()
+            self._submit_executor_close(cancelled_pool)
+            if next_job.staged_ref_ids:
+                with self._lock:
+                    # close() drains the remaining leases after stopping dispatch.
+                    if not self._stop:
+                        self._maintenance_executor.submit(self._release_job_refs, next_job)
+
+    def _finish_interrupted_job_locked(self, state: JobState, error: Exception) -> None:
+        if self._jobs.get(state.job_id) is not state:
+            return
+        state.status = "CANCELLED" if state.cancel_requested else "FAILED"
+        state.error = "" if state.cancel_requested else str(error)
+        state.finished_at = utc_now()
+        self._refresh_job_previews_locked(state.job_id)
+        self._job_timing_finalize_locked(state.job_id)
 
     def _run_job(self, job_id: str) -> None:
         with self._lock:
@@ -1788,11 +1938,7 @@ class JobQueueManager:
                 state = self._jobs.get(job_id)
                 if state is not None:
                     self._job_timing_finish_locked(job_id, "resolve_refs", "resolve_refs_ms")
-                    self._job_timing_finalize_locked(job_id)
-                state.status = "FAILED"
-                state.finished_at = utc_now()
-                state.error = str(exc)
-                self._invalidate_summary_locked()
+                    self._finish_interrupted_job_locked(state, exc)
             return
 
         if _uses_job_hooks(payload):
@@ -1820,10 +1966,20 @@ class JobQueueManager:
         )
 
         if self._controlplane_target in ("", "local"):
-            root = str(self.result_object_dir or _job_queue_object_dir())
-            artifact = _commit_result_file(path, object_dir=root, fmt=fmt, size_bytes=path.stat().st_size,
-                                           materialize_as="json", copy_source=True)
-            return DataStore(root).result_ref_from_stored_artifact(artifact)
+            ref_id = f"job-result-{uuid.uuid4().hex}"
+            root = Path(self.result_object_dir or _job_queue_object_dir()) / ref_id
+            try:
+                artifact = _commit_result_file(
+                    path, object_dir=str(root), fmt=fmt, size_bytes=path.stat().st_size,
+                    materialize_as="json", copy_source=True,
+                )
+                ref = DataStore(str(root)).result_ref_from_stored_artifact(artifact)
+            except Exception:
+                shutil.rmtree(root, ignore_errors=True)
+                raise
+            with self._lock:
+                self._local_results[ref_id] = root
+            return replace(ref, ref_id=ref_id, locator_kind="job_local")
         target = self._controlplane_target
         clients, replicas = _select_job_staging_clients(target=target, runtime="py3", timeout_sec=timeout_sec, replica_count=0)
         with contextlib.ExitStack() as stack:
@@ -1838,9 +1994,15 @@ class JobQueueManager:
                           logical_type="json", format=fmt, size_bytes=uploaded.size_bytes,
                           materialize_as="json", locator_kind="controlplane", locator_token=target)
             registry = DataRegistryClient(target, timeout_sec=timeout_sec, infocenter_token=os.getenv("PYCLOUD_INFOCENTER_TOKEN", ""))
-            registry.register(ref, replicas=_replicas_for_uploaded_ref(uploaded, replicas),
-                              ttl_sec=max(self._retention_sec * 2, get_job_staged_ref_ttl_sec()),
-                              locator_kind="controlplane", locator_token=target)
+            try:
+                registry.register(
+                    ref, replicas=_replicas_for_uploaded_ref(uploaded, replicas),
+                    ttl_sec=max(self._retention_sec * 2, get_job_staged_ref_ttl_sec()),
+                    locator_kind="controlplane", locator_token=target,
+                )
+            except Exception:
+                self._release_ids([ref.ref_id])
+                raise
             return ref
 
     def _run_job_with_hooks(
@@ -1851,6 +2013,8 @@ class JobQueueManager:
         client_id: str,
         job_id_snapshot: str,
     ) -> None:
+        with self._lock:
+            job = self._jobs[job_id]
         is_local_module_import = _is_local_module_import_job(
             payload,
             controlplane_target=self._controlplane_target,
@@ -1865,12 +2029,7 @@ class JobQueueManager:
             )
         if not is_local_module_import and not blob:
             with self._lock:
-                state = self._jobs.get(job_id)
-                if state is not None:
-                    state.status = "FAILED"
-                    state.finished_at = utc_now()
-                    state.error = "job hook mode requires blob_b64/blob_ref"
-                    self._invalidate_summary_locked()
+                self._finish_interrupted_job_locked(job, ValueError("job hook mode requires blob_b64/blob_ref"))
             return
 
         package_format = str(payload.get("package_format", "py") or "py").strip() or "py"
@@ -1896,6 +2055,7 @@ class JobQueueManager:
         produced = None
         stream = None
         result_files = contextlib.ExitStack()
+        unpublished_ids = []
         import_path_context = _job_module_import_path(payload.get("source_root")) if is_local_module_import else contextlib.nullcontext()
         try:
             import_path_context.__enter__()
@@ -1969,6 +2129,8 @@ class JobQueueManager:
                 task_resource_paths=task_resource_paths,
                 effective_managed_global_names=effective_managed_global_names,
             )
+            if job.cancel_event.is_set():
+                raise CancelledError()
             executor = self._prepare_shared_pool_for_job(
                 job_id=job_id,
                 job_id_snapshot=job_id_snapshot,
@@ -1997,6 +2159,8 @@ class JobQueueManager:
 
             def _payload_stream() -> Any:
                 for item in produced:
+                    if job.cancel_event.is_set():
+                        return
                     if not isinstance(item, dict):
                         raise RuntimeError("task_generator must yield dict payloads")
                     yield dict(item)
@@ -2039,6 +2203,7 @@ class JobQueueManager:
             first_result_wait_ms = 0.0
             stream = executor.imap_unordered(
                 _payload_stream(),
+                cancel_event=job.cancel_event,
                 max_in_flight=_resolve_job_executor_max_in_flight(executor, payload.get("max_in_flight")),
                 receive_batch=max(1, int(payload.get("receive_batch", 10) or 10)),
                 submit_timeout_sec=float(payload.get("submit_timeout_sec", 60.0) or 60.0),
@@ -2053,15 +2218,9 @@ class JobQueueManager:
             )
             for task_index, result in stream:
                 result_index = int(task_index)
-                with self._lock:
-                    current_state = self._jobs.get(job_id)
-                    cancel_requested = bool(current_state.cancel_requested) if current_state is not None else False
-                if cancel_requested:
-                    try:
-                        executor.cancel_job(reason="job queue cancel", job_id=job_id_snapshot)
-                    except Exception:
-                        pass
-                    break
+                if job.cancel_event.is_set():
+                    executor.cancel_job(reason="job queue cancel", job_id=job_id_snapshot)
+                    raise CancelledError()
                 rendered_results.append(
                     {
                         "index": result_index,
@@ -2110,6 +2269,8 @@ class JobQueueManager:
                     current_state.timing["first_result_wait_ms"] = first_result_wait_ms
                     current_state.timing["running_tasks_ms"] = running_tasks_ms
 
+            if job.cancel_event.is_set():
+                raise CancelledError()
             final_from_rows = default_aggregation and bool(chunks)
             if default_aggregation and not chunks:
                 state_obj = {"results": [{"index": row["index"], "result": row["result"]} for row in rendered_results]}
@@ -2157,25 +2318,31 @@ class JobQueueManager:
             terminal_writeback_started = time.monotonic()
             final_result_preview = f"{result_count} task results" if final_from_rows else _preview_job_value(final_result)
             timeout = float(payload.get("timeout_sec", 10.0) or 10.0)
+
+            def publish(path: Path, fmt: str) -> DataRef:
+                if job.cancel_event.is_set():
+                    raise CancelledError()
+                ref = self._publish_result_file(path, fmt, timeout_sec=timeout)
+                unpublished_ids.append(ref.ref_id)
+                return ref
+
             final_ref = None
             if not final_from_rows and buffered_size + estimate_payload_inline_size(final_result) >= threshold:
-                final_ref = self._publish_result_file(*spool(final_result, "final"), timeout_sec=timeout)
+                final_ref = publish(*spool(final_result, "final"))
                 final_result = None
-            result_refs = [self._publish_result_file(path, fmt, timeout_sec=timeout) for path, fmt in chunks]
+            result_refs = [publish(path, fmt) for path, fmt in chunks]
             with self._lock:
                 state = self._jobs.get(job_id)
-                if state is None:
-                    return
+                if state is not job or job.cancel_requested:
+                    raise CancelledError()
                 state.final_result_from_rows = final_from_rows
                 state.result_chunks = result_refs
                 state.final_result_ref = final_ref
                 state.results = rendered_results
                 state.final_result = final_result
                 state.finished_at = utc_now()
-                if state.cancel_requested:
-                    state.status = "CANCELLED"
-                else:
-                    state.status = "SUCCEEDED"
+                state.status = "SUCCEEDED"
+                unpublished_ids.clear()
                 state.checkpoint["phase"] = "terminal_done"
                 state.timing["terminal_writeback_ms"] = _ms(time.monotonic() - terminal_writeback_started)
                 state.final_result_preview = final_result_preview
@@ -2189,16 +2356,14 @@ class JobQueueManager:
                 result_count,
             )
         except Exception as exc:
-            logger.exception("[JobQueue] run hooks job failed job_id=%s", job_id_snapshot)
+            if job.cancel_requested and not isinstance(exc, CancelledError):
+                logger.warning("job interrupted during cancellation job_id=%s", job_id, exc_info=True)
+            if not job.cancel_requested:
+                logger.exception("[JobQueue] run hooks job failed job_id=%s", job_id_snapshot)
             with self._lock:
-                state = self._jobs.get(job_id)
-                if state is not None:
-                    self._job_timing_finalize_locked(job_id)
-                    state.status = "FAILED"
-                    state.finished_at = utc_now()
-                    state.error = str(exc)
-                    self._refresh_job_previews_locked(job_id)
+                self._finish_interrupted_job_locked(job, exc)
         finally:
+            self._release_ids(unpublished_ids)
             result_files.close()
             stream = None
             produced = None

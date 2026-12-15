@@ -21,6 +21,7 @@ import tarfile
 import zipfile
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from multiprocessing.util import Finalize
 from pathlib import Path
 from typing import Any, Dict, Optional, Sequence, Tuple
 
@@ -61,7 +62,7 @@ service_timing_logger = logging.getLogger("pycloud_parallel.service_timing")
 _ROUTER_CACHE_LOCK = threading.Lock()
 _ROUTER_CACHE: Dict[str, Tuple[Any, Dict[str, Any], Dict[str, Tuple[str, str]]]] = {}
 _MANAGED_GLOBALS_CACHE_LOCK = threading.Lock()
-_MANAGED_GLOBALS_CACHE: Dict[str, str] = {}
+_MANAGED_GLOBALS_CACHE: Dict[str, Tuple[str, Finalize]] = {}
 _MANAGED_GLOBALS_APPLY_LOCKS_LOCK = threading.Lock()
 _MANAGED_GLOBALS_APPLY_LOCKS: Dict[str, threading.Lock] = {}
 _NATIVE_PATH = type(Path())
@@ -1072,9 +1073,10 @@ def _apply_managed_globals_to_router(
             apply_lock = threading.Lock()
             _MANAGED_GLOBALS_APPLY_LOCKS[normalized_scope_dir] = apply_lock
 
-    with apply_lock:
+    with apply_lock, contextlib.ExitStack() as global_files:
         with _MANAGED_GLOBALS_CACHE_LOCK:
-            if _MANAGED_GLOBALS_CACHE.get(normalized_scope_dir) == normalized_digest:
+            previous = _MANAGED_GLOBALS_CACHE.get(normalized_scope_dir)
+            if previous is not None and previous[0] == normalized_digest:
                 service_timing_logger.info(
                     "[ManagedGlobals] cache_hit scope_dir=%s digest=%s total_ms=%.3f",
                     normalized_scope_dir,
@@ -1125,7 +1127,9 @@ def _apply_managed_globals_to_router(
             resolved_value = serialized_value if value_codec in set(PICKLE_SERIALIZATION_MODES) else convert_dict_to_arrow(serialized_value)
             key_convert_ms = (time.perf_counter() - convert_started) * 1000.0
             resolve_started = time.perf_counter()
-            resolved_values[name] = _resolve_object_refs_in_payload(resolved_value, object_dir=object_dir)
+            resolved_values[name] = _resolve_object_refs_in_payload(
+                resolved_value, object_dir=object_dir, cleanup=global_files,
+            )
             key_resolve_refs_ms = (time.perf_counter() - resolve_started) * 1000.0
             key_total_ms = (time.perf_counter() - key_started) * 1000.0
             value_json_ms += key_value_json_ms
@@ -1187,8 +1191,12 @@ def _apply_managed_globals_to_router(
                         globals_dict[normalized_name] = value
         assign_ms = (time.perf_counter() - assign_started) * 1000.0
 
+        # Global inputs outlive one task, until replacement or worker shutdown.
+        release_files = Finalize(None, global_files.pop_all().close, exitpriority=10)
         with _MANAGED_GLOBALS_CACHE_LOCK:
-            _MANAGED_GLOBALS_CACHE[normalized_scope_dir] = normalized_digest
+            _MANAGED_GLOBALS_CACHE[normalized_scope_dir] = (normalized_digest, release_files)
+        if previous is not None:
+            previous[1]()
         service_timing_logger.info(
             "[ManagedGlobals] applied scope_dir=%s digest=%s entry_module=%s method=%s session_kind=%s keys=%s manifest_ms=%.3f value_json_ms=%.3f convert_ms=%.3f resolve_refs_ms=%.3f hook_ms=%.3f assign_ms=%.3f total_ms=%.3f per_key=%s",
             normalized_scope_dir,
@@ -1271,7 +1279,7 @@ def _execute_payload_in_subprocess(
         return timings
 
     try:
-        with _temporary_working_dir(work_dir):
+        with _temporary_working_dir(work_dir), contextlib.ExitStack() as input_files:
             try:
                 module, router, _method_info = _load_callable_router(
                     artifact_path,
@@ -1356,7 +1364,9 @@ def _execute_payload_in_subprocess(
                         inbound_payload,
                         object_dir=object_dir,
                         policy=payload_policy,
-                        resolve_object_refs=lambda value: _resolve_object_refs_in_payload(value, object_dir=object_dir),
+                        resolve_object_refs=lambda value: _resolve_object_refs_in_payload(
+                            value, object_dir=object_dir, cleanup=input_files,
+                        ),
                     )
                     if source_kind == SOURCE_KIND_MODULE_IMPORT and invoke_context:
                         try:

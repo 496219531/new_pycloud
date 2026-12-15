@@ -2,6 +2,7 @@ from __future__ import annotations
 
 """Result storage/materialization helpers for NodeControl domain."""
 
+import contextlib
 import hashlib
 import io
 import json
@@ -13,7 +14,7 @@ import uuid
 from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional, Tuple
+from typing import Any, BinaryIO, Dict, Optional, Tuple
 
 from pycloud_parallel.controlplane.config import (
     FILE_HASH_CHUNK_SIZE_BYTES,
@@ -27,7 +28,6 @@ from pycloud_parallel.controlplane.config import (
 from pycloud_parallel.data.ref import DataRef, coerce_data_ref, maybe_data_ref, resolve_data_ref_materialize_as
 from pycloud_parallel.controlplane.data_store import DataStore
 from pycloud_parallel.controlplane.node.filesystem import (
-    _materialized_objects_dir,
     _segment_relpath,
     _segment_writer_key,
     _segment_writer_lock,
@@ -41,6 +41,9 @@ from pycloud_parallel.controlplane.object_file_source import (
 )
 from pycloud_parallel.controlplane.node.object_meta import (
     _load_object_meta,
+    _object_guard,
+    _segment_guard,
+    _touch_object_last_at,
     touch_object_last_at_throttled,
     _write_object_meta,
 )
@@ -75,6 +78,10 @@ class LargeResultError(ValueError):
 
 class ObjectResolutionError(RuntimeError):
     """Raised when a large-data reference cannot be materialized on the node."""
+
+
+class _ArtifactIntegrityError(ObjectResolutionError):
+    """A cached artifact does not match its content address."""
 
 
 def _materialize_object_bytes(*, blob: bytes, fmt: str, materialize_as: str) -> Any:
@@ -154,31 +161,17 @@ def _is_transient_filesystem_permission_error(exc: BaseException) -> bool:
 
 
 def _replace_file_with_retry(source_path: Path, final_path: Path, *, max_attempts: int = 8) -> None:
-    last_exc: Optional[BaseException] = None
-    for attempt in range(max(1, int(max_attempts))):
+    # Callers already check for a reusable object. An existing destination
+    # here may be a truncated copy and must be replaced with the valid file.
+    attempts = max(1, max_attempts)
+    for attempt in range(attempts):
         try:
-            if final_path.exists():
-                source_path.unlink(missing_ok=True)
-                return
             os.replace(str(source_path), str(final_path))
             return
-        except FileNotFoundError:
-            if final_path.exists() or not source_path.exists():
-                return
-            raise
-        except Exception as exc:
-            if final_path.exists():
-                source_path.unlink(missing_ok=True)
-                return
-            if not _is_transient_filesystem_permission_error(exc):
+        except OSError as exc:
+            if attempt + 1 == attempts or not _is_transient_filesystem_permission_error(exc):
                 raise
-            last_exc = exc
-            time.sleep(min(0.5, 0.02 * float(attempt + 1)))
-    if final_path.exists():
-        source_path.unlink(missing_ok=True)
-        return
-    if last_exc is not None:
-        raise last_exc
+            time.sleep(min(0.5, 0.02 * (attempt + 1)))
 
 
 def _write_object_meta_with_retry(
@@ -269,16 +262,68 @@ def _object_artifact_from_meta(object_dir: Path, *, object_id: str, meta: Dict[s
     )
 
 
+def _stream_verified_artifact(artifact: ObjectArtifact, output: Optional[BinaryIO] = None) -> None:
+    """Verify exactly one object, even when its segment has other records."""
+    segmented = artifact.storage_backend == "segment"
+    remaining = artifact.size_bytes
+    digest = hashlib.sha256()
+    with open(artifact.segment_path if segmented else artifact.path, "rb") as source:
+        if segmented:
+            if artifact.segment_length != remaining:
+                raise _ArtifactIntegrityError("segment length mismatch")
+            source.seek(artifact.segment_offset)
+        while remaining:
+            chunk = source.read(min(remaining, FILE_HASH_CHUNK_SIZE_BYTES))
+            if not chunk:
+                raise _ArtifactIntegrityError(f"incomplete object {artifact.object_id}")
+            digest.update(chunk)
+            if output is not None:
+                output.write(chunk)
+            remaining -= len(chunk)
+        if not segmented and source.read(1):
+            raise _ArtifactIntegrityError(f"size mismatch for object {artifact.object_id}")
+    if object_id_from_sha256_hex(digest.hexdigest()) != artifact.object_id:
+        raise _ArtifactIntegrityError(f"SHA-256 mismatch for object {artifact.object_id}")
+
+
+def _artifact_matches_content(artifact: ObjectArtifact) -> bool:
+    try:
+        _stream_verified_artifact(artifact)
+    except (FileNotFoundError, ObjectResolutionError):
+        return False
+    return True
+
+
 def _read_object_artifact_bytes(artifact: ObjectArtifact) -> bytes:
-    if artifact.storage_backend == "segment":
-        with open(artifact.segment_path, "rb") as fp:
-            fp.seek(max(0, int(artifact.segment_offset or 0)))
-            return fp.read(max(0, int(artifact.segment_length or artifact.size_bytes or 0)))
-    return Path(artifact.path).read_bytes()
+    with io.BytesIO() as output:
+        _stream_verified_artifact(artifact, output)
+        return output.getvalue()
 
 
-def _materialized_object_path(root: Path, *, object_id: str, fmt: str) -> Path:
-    return object_storage_path(_materialized_objects_dir(root), object_id=object_id, fmt=fmt)
+def _copy_artifact_to_path(artifact: ObjectArtifact, target_path: Optional[Path] = None) -> Path:
+    """Return a caller-owned copy. Publish explicit destinations atomically."""
+    if target_path is not None:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        source = Path(artifact.segment_path or artifact.path)
+        if target_path.exists() and target_path.samefile(source):
+            raise ValueError("download destination is the backing object")
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=target_path.parent if target_path is not None else None,
+            prefix="pycloud-result-", suffix=object_format_suffix(artifact.format), delete=False,
+        ) as output:
+            tmp = Path(output.name)
+            _stream_verified_artifact(artifact, output)
+        if target_path is not None:
+            _replace_file_with_retry(tmp, target_path)
+            return target_path
+        result = tmp
+        tmp = None
+        return result
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
 
 
 def _data_ref_remote_targets(data_ref: DataRef) -> tuple[str, ...]:
@@ -343,19 +388,21 @@ def _cache_remote_data_ref(data_ref: DataRef, *, object_dir: Path, target: str) 
         )
 
     cache_started_at = time.perf_counter()
+    created_at = utc_now()
     try:
-        _replace_file_with_retry(tmp_path, final_path)
+        with _object_guard(object_dir, normalized_id):
+            existing = _load_object_meta(object_dir, object_id=normalized_id)
+            if existing:
+                artifact = _object_artifact_from_meta(object_dir, object_id=normalized_id, meta=existing)
+                if artifact.size_bytes == actual_size and _artifact_matches_content(artifact):
+                    return artifact
+            _replace_file_with_retry(tmp_path, final_path)
+            _write_object_meta_with_retry(
+                object_dir, object_id=normalized_id, fmt=normalized_format,
+                size_bytes=actual_size, created_at=created_at, last_at=created_at,
+            )
     finally:
         tmp_path.unlink(missing_ok=True)
-    created_at = utc_now()
-    _write_object_meta_with_retry(
-        object_dir,
-        object_id=normalized_id,
-        fmt=normalized_format,
-        size_bytes=actual_size,
-        created_at=created_at,
-        last_at=created_at,
-    )
     cache_ms = (time.perf_counter() - cache_started_at) * 1000.0
     log_payload_flow(
         "dataref_remote_fetch_done",
@@ -379,31 +426,29 @@ def _materialize_object_artifact(
     artifact: ObjectArtifact,
     *,
     materialize_as: str,
-    root: Path,
+    target_path: Optional[Path] = None,
 ) -> Any:
+    if materialize_as == "path":
+        return _copy_artifact_to_path(artifact, target_path)
+    serialized = artifact.format in {"structured_v1", "pickle_stable_v1", "pickle_native_v1"}
+    if materialize_as == "bytes" or serialized:
+        validate_bytes_materialize_size(artifact.size_bytes, context=f"object {artifact.object_id}")
     if artifact.storage_backend == "file":
         candidate = Path(artifact.path)
-        if materialize_as == "path":
-            return candidate
+        if serialized or materialize_as == "bytes":
+            blob = _read_object_artifact_bytes(artifact)
+            return deserialize_by_mode(blob, mode=artifact.format) if serialized else blob
+        # Path-based decoders bypass the verified byte reader. Check the file
+        # in bounded chunks before passing it to numpy, pandas or ZipFile.
+        if materialize_as in {"ndarray", "dataframe", "series"} or artifact.format == "resultbundle":
+            _stream_verified_artifact(artifact)
         if artifact.format == "resultbundle" and materialize_as == "json":
             from pycloud_parallel.controlplane.result_container import load_result_bundle
             return load_result_bundle(candidate)
-        if str(artifact.format or "").strip().lower() in {"structured_v1", "pickle_stable_v1", "pickle_native_v1"}:
-            validate_bytes_materialize_size(
-                int(artifact.size_bytes or candidate.stat().st_size),
-                context=f"object {artifact.object_id}",
-            )
-            return deserialize_by_mode(candidate.read_bytes(), mode=str(artifact.format or "").strip().lower())
-        if materialize_as == "bytes":
-            validate_bytes_materialize_size(
-                int(artifact.size_bytes or candidate.stat().st_size),
-                context=f"object {artifact.object_id}",
-            )
-            return candidate.read_bytes()
         if materialize_as == "text":
-            return candidate.read_text(encoding="utf-8")
+            return _read_object_artifact_bytes(artifact).decode("utf-8")
         if materialize_as == "json":
-            return convert_dict_to_arrow(json.loads(candidate.read_text(encoding="utf-8")))
+            return convert_dict_to_arrow(json.loads(_read_object_artifact_bytes(artifact).decode("utf-8")))
         if materialize_as == "ndarray":
             try:
                 import numpy as np
@@ -451,29 +496,14 @@ def _materialize_object_artifact(
             return frame.iloc[:, 0]
         raise ObjectResolutionError(f"unsupported materialize_as: {materialize_as!r}")
 
-    if materialize_as == "path" or artifact.format == "resultbundle":
-        candidate = _materialized_object_path(root, object_id=artifact.object_id, fmt=artifact.format)
-        candidate.parent.mkdir(parents=True, exist_ok=True)
-        if not candidate.exists():
-            with tempfile.NamedTemporaryFile(dir=candidate.parent, delete=False) as out:
-                tmp = Path(out.name)
-            try:
-                with Path(artifact.segment_path).open("rb") as source, tmp.open("wb") as out:
-                    source.seek(artifact.segment_offset)
-                    remaining = artifact.segment_length
-                    while remaining:
-                        chunk = source.read(min(remaining, FILE_HASH_CHUNK_SIZE_BYTES))
-                        if not chunk:
-                            raise IOError("incomplete result segment")
-                        out.write(chunk)
-                        remaining -= len(chunk)
-                _replace_file_with_retry(tmp, candidate)
-            finally:
-                tmp.unlink(missing_ok=True)
-        if materialize_as == "path":
-            return candidate
+    if artifact.format == "resultbundle":
         from pycloud_parallel.controlplane.result_container import load_result_bundle
-        return load_result_bundle(candidate)
+
+        candidate = _copy_artifact_to_path(artifact)
+        try:
+            return load_result_bundle(candidate)
+        finally:
+            candidate.unlink(missing_ok=True)
     blob = _read_object_artifact_bytes(artifact)
     return _materialize_object_bytes(blob=blob, fmt=artifact.format, materialize_as=materialize_as)
 
@@ -487,47 +517,9 @@ def _append_bytes_to_segment(
     materialize_as: str,
     created_at: Optional[datetime] = None,
 ) -> StoredResultArtifact:
-    root = Path(object_dir).resolve()
-    segments_root = _segments_dir(root)
-    segments_root.mkdir(parents=True, exist_ok=True)
-    lock = _segment_writer_lock(root)
-    with lock:
-        key = _segment_writer_key(root)
-        current_segment = Path(_SEGMENT_WRITER_STATE.get(key, "")).resolve() if _SEGMENT_WRITER_STATE.get(key) else None
-        if (
-            current_segment is None
-            or not current_segment.exists()
-            or (current_segment.stat().st_size + len(blob)) > max(1, int(OBJECT_SEGMENT_TARGET_BYTES))
-        ):
-            current_segment = segments_root / f"segment-{os.getpid()}-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}.bin"
-            current_segment.touch()
-            _SEGMENT_WRITER_STATE[key] = str(current_segment)
-        with current_segment.open("ab") as fp:
-            offset = fp.tell()
-            fp.write(blob)
-        relpath = _segment_relpath(root, current_segment)
-    current_time = created_at or utc_now()
-    _write_object_meta_with_retry(
-        root,
-        object_id=object_id,
-        fmt=fmt,
-        size_bytes=len(blob),
-        created_at=current_time,
-        last_at=current_time,
-        storage_backend="segment",
-        segment_relpath=relpath,
-        segment_offset=offset,
-        segment_length=len(blob),
-    )
-    return StoredResultArtifact(
-        object_id=object_id,
-        format=normalize_object_format(fmt, default="bin"),
-        size_bytes=len(blob),
-        materialize_as=normalize_materialize_as(materialize_as, default="path"),
-        storage_backend="segment",
-        segment_relpath=relpath,
-        segment_offset=offset,
-        segment_length=len(blob),
+    return _append_to_segment(
+        object_dir, object_id=object_id, fmt=fmt, source=io.BytesIO(blob), size_bytes=len(blob),
+        materialize_as=materialize_as, created_at=created_at,
     )
 
 
@@ -541,49 +533,75 @@ def _append_file_to_segment(
     materialize_as: str,
     created_at: Optional[datetime] = None,
 ) -> StoredResultArtifact:
+    with source_path.open("rb") as source:
+        return _append_to_segment(
+            object_dir, object_id=object_id, fmt=fmt, source=source,
+            size_bytes=max(0, int(size_bytes or source_path.stat().st_size)),
+            materialize_as=materialize_as, created_at=created_at,
+        )
+
+
+def _append_to_segment(
+    object_dir: Path, *, object_id: str, fmt: str, source: BinaryIO, size_bytes: int,
+    materialize_as: str, created_at: Optional[datetime],
+) -> StoredResultArtifact:
     root = Path(object_dir).resolve()
     segments_root = _segments_dir(root)
     segments_root.mkdir(parents=True, exist_ok=True)
-    normalized_size = max(0, int(size_bytes or source_path.stat().st_size))
-    lock = _segment_writer_lock(root)
-    with lock:
-        key = _segment_writer_key(root)
-        current_segment = Path(_SEGMENT_WRITER_STATE.get(key, "")).resolve() if _SEGMENT_WRITER_STATE.get(key) else None
-        if (
-            current_segment is None
-            or not current_segment.exists()
-            or (current_segment.stat().st_size + normalized_size) > max(1, int(OBJECT_SEGMENT_TARGET_BYTES))
-        ):
-            current_segment = segments_root / f"segment-{os.getpid()}-{int(time.time() * 1000)}-{uuid.uuid4().hex[:8]}.bin"
-            current_segment.touch()
-            _SEGMENT_WRITER_STATE[key] = str(current_segment)
-        with current_segment.open("ab") as out_fp:
-            offset = out_fp.tell()
-            with source_path.open("rb") as in_fp:
-                shutil.copyfileobj(in_fp, out_fp)
-        relpath = _segment_relpath(root, current_segment)
-    current_time = created_at or utc_now()
-    _write_object_meta_with_retry(
-        root,
-        object_id=object_id,
-        fmt=fmt,
-        size_bytes=normalized_size,
-        created_at=current_time,
-        last_at=current_time,
-        storage_backend="segment",
-        segment_relpath=relpath,
-        segment_offset=offset,
-        segment_length=normalized_size,
-    )
+    key = _segment_writer_key(root)
+    with _segment_writer_lock(root):
+        while True:
+            previous = _SEGMENT_WRITER_STATE.get(key)
+            segment = Path(previous) if previous else segments_root / f"segment-{os.getpid()}-{uuid.uuid4().hex}.bin"
+            relpath = _segment_relpath(root, segment)
+            # Cleanup must see the new reference before it can unlink this file.
+            with _segment_guard(root, relpath):
+                if previous and (
+                    not segment.exists() or segment.stat().st_size + size_bytes > OBJECT_SEGMENT_TARGET_BYTES
+                ):
+                    _SEGMENT_WRITER_STATE.pop(key, None)
+                    continue
+                with segment.open("ab") as output:
+                    offset = output.tell()
+                    shutil.copyfileobj(source, output, length=FILE_HASH_CHUNK_SIZE_BYTES)
+                    if output.tell() - offset != size_bytes:
+                        output.truncate(offset)
+                        raise IOError("segment source size changed during append")
+                _SEGMENT_WRITER_STATE[key] = str(segment)
+                current_time = created_at or utc_now()
+                _write_object_meta_with_retry(
+                    root, object_id=object_id, fmt=fmt, size_bytes=size_bytes,
+                    created_at=current_time, last_at=current_time, storage_backend="segment",
+                    segment_relpath=relpath, segment_offset=offset, segment_length=size_bytes,
+                )
+                break
     return StoredResultArtifact(
         object_id=object_id,
         format=normalize_object_format(fmt, default="bin"),
-        size_bytes=normalized_size,
+        size_bytes=size_bytes,
         materialize_as=normalize_materialize_as(materialize_as, default="path"),
         storage_backend="segment",
         segment_relpath=relpath,
         segment_offset=offset,
-        segment_length=normalized_size,
+        segment_length=size_bytes,
+    )
+
+
+def _existing_result(root: Path, object_id: str, fmt: str, size: int, materialize_as: str) -> Optional[StoredResultArtifact]:
+    """Reuse the published location while holding the object guard."""
+    meta = _load_object_meta(root, object_id=object_id)
+    if not meta or meta.get("format") != fmt:
+        return None
+    artifact = _object_artifact_from_meta(root, object_id=object_id, meta=meta)
+    if artifact.size_bytes != size or not _artifact_matches_content(artifact):
+        return None
+    _touch_object_last_at(root, object_id=object_id)
+    return StoredResultArtifact(
+        object_id=object_id, format=fmt, size_bytes=size,
+        materialize_as=normalize_materialize_as(materialize_as, default="path"),
+        storage_backend=artifact.storage_backend,
+        segment_relpath=meta.get("segment_relpath", ""),
+        segment_offset=artifact.segment_offset, segment_length=artifact.segment_length,
     )
 
 
@@ -610,17 +628,23 @@ def _commit_result_file(
     object_id = object_id_from_sha256_hex(digest)
     normalized_format = normalize_object_format(fmt, source_name=source_path.name, default="bin")
     final_path = object_storage_path(root, object_id=object_id, fmt=normalized_format)
-    final_path.parent.mkdir(parents=True, exist_ok=True)
-    _replace_file_with_retry(source_path, final_path)
-    created_at = utc_now()
-    _write_object_meta_with_retry(
-        root,
-        object_id=object_id,
-        fmt=normalized_format,
-        size_bytes=max(0, int(size_bytes or final_path.stat().st_size)),
-        created_at=created_at,
-        last_at=created_at,
-    )
+    with _object_guard(root, object_id):
+        existing = _existing_result(root, object_id, normalized_format, source_path.stat().st_size, materialize_as)
+        if existing is not None:
+            if source_path.resolve() != final_path.resolve():
+                source_path.unlink(missing_ok=True)
+            return existing
+        final_path.parent.mkdir(parents=True, exist_ok=True)
+        _replace_file_with_retry(source_path, final_path)
+        created_at = utc_now()
+        _write_object_meta_with_retry(
+            root,
+            object_id=object_id,
+            fmt=normalized_format,
+            size_bytes=max(0, int(size_bytes or final_path.stat().st_size)),
+            created_at=created_at,
+            last_at=created_at,
+        )
     return StoredResultArtifact(
         object_id=object_id,
         format=normalized_format,
@@ -634,13 +658,14 @@ def _commit_result_segment(blob: bytes, *, object_dir: str, fmt: str, materializ
     validate_object_size_bytes(len(blob), context="result object")
     digest = hashlib.sha256(blob).hexdigest()
     object_id = object_id_from_sha256_hex(digest)
-    return _append_bytes_to_segment(
-        Path(object_dir).resolve(),
-        object_id=object_id,
-        fmt=fmt,
-        blob=blob,
-        materialize_as=materialize_as,
-    )
+    root = Path(object_dir).resolve()
+    with _object_guard(root, object_id):
+        existing = _existing_result(root, object_id, fmt, len(blob), materialize_as)
+        if existing is not None:
+            return existing
+        return _append_bytes_to_segment(
+            root, object_id=object_id, fmt=fmt, blob=blob, materialize_as=materialize_as,
+        )
 
 
 def _store_result_path(path: Path, *, object_dir: str) -> StoredResultArtifact:
@@ -718,8 +743,14 @@ def _store_result_json(value: Any, *, object_dir: str) -> StoredResultArtifact:
         size = path.stat().st_size
         validate_object_size_bytes(size, context="result object")
         if fmt == "json" and size <= OBJECT_SEGMENT_MAX_BYTES:
-            return _append_file_to_segment(root, object_id=object_id_from_sha256_hex(_sha256_file(path)),
-                                           fmt=fmt, source_path=path, size_bytes=size, materialize_as="json")
+            object_id = object_id_from_sha256_hex(_sha256_file(path))
+            with _object_guard(root, object_id):
+                existing = _existing_result(root, object_id, fmt, size, "json")
+                if existing is not None:
+                    return existing
+                return _append_file_to_segment(
+                    root, object_id=object_id, fmt=fmt, source_path=path, size_bytes=size, materialize_as="json",
+                )
         return _commit_result_file(path, object_dir=str(root), fmt=fmt, size_bytes=size, materialize_as="json")
 
 
@@ -793,6 +824,14 @@ def _normalize_result_value(
         log_payload_flow("result_ref_store", path_type="path", summary=summarize_payload_flow_value(ret))
         return data_store.store_path(ret)
 
+    if isinstance(ret, (dict, list)):
+        if not _should_skip_inline_attempt(ret):
+            is_inline, inline_value = _try_inline_result(ret)
+            if is_inline:
+                return inline_value
+        log_payload_flow("result_ref_store", path_type="json", summary=summarize_payload_flow_value(ret))
+        return data_store.store_json(ret)
+
     try:
         import pandas as pd
 
@@ -826,16 +865,9 @@ def _normalize_result_value(
     except ImportError:
         pass
 
-    if isinstance(ret, (dict, list)):
-        if _should_skip_inline_attempt(ret):
-            log_payload_flow("result_ref_store", path_type="json", summary=summarize_payload_flow_value(ret))
-            return data_store.store_json(ret)
-
     is_inline, inline_value = _try_inline_result(ret)
     if is_inline:
         return inline_value
-    if isinstance(ret, (dict, list)):
-        return data_store.store_json(ret)
     raise LargeResultError(
         "task result exceeds inline limit and must be returned as "
         "Path/DataFrame/Series/ndarray for DataRef storage"
@@ -969,10 +1001,17 @@ def _data_store_for_object_dir(
     )
 
 
-def _resolve_single_data_ref(ref: DataRef | object, *, object_dir: str) -> Any:
+def _resolve_single_data_ref(
+    ref: DataRef | object, *, object_dir: str, target_path: Optional[Path] = None,
+) -> Any:
     data_ref = ref if isinstance(ref, DataRef) else coerce_data_ref(ref)
     root = Path(str(object_dir or "")).resolve()
-    materialized = resolve_data_ref_materialize_as(data_ref, default="path")
+    if data_ref.locator_kind == "job_local":
+        identifier = data_ref.ref_id[len("job-result-"):]
+        if data_ref.ref_id != f"job-result-{uuid.UUID(hex=identifier).hex}":
+            raise ObjectResolutionError("invalid local job result reference")
+        root = root / data_ref.ref_id
+    materialized = "path" if target_path is not None else resolve_data_ref_materialize_as(data_ref, default="path")
     log_payload_flow(
         "object_ref_resolve",
         materialize_as=materialized,
@@ -995,22 +1034,29 @@ def _resolve_single_data_ref(ref: DataRef | object, *, object_dir: str) -> Any:
                 created_at=utc_now(),
                 storage_backend="file",
             )
+    local_error = None
     if artifact is not None:
+        if target_path is not None and data_ref.size_bytes and data_ref.size_bytes != artifact.size_bytes:
+            raise ObjectResolutionError("conflicting result download lengths")
         fallback_path = Path(artifact.path) if artifact.path else Path(artifact.segment_path)
         touch_object_last_at_throttled(root, object_id=data_ref.object_id, fallback_path=fallback_path)
         materialize_started_at = time.perf_counter()
-        resolved = _materialize_object_artifact(
-            artifact,
-            materialize_as=materialized,
-            root=root,
-        )
-        log_payload_flow(
-            "object_ref_resolved",
-            materialize_as=materialized,
-            summary=summarize_payload_flow_value(resolved),
-            worker_dataref_materialize_ms=(time.perf_counter() - materialize_started_at) * 1000.0,
-        )
-        return resolved
+        try:
+            resolved = _materialize_object_artifact(
+                artifact,
+                materialize_as=materialized,
+                target_path=target_path,
+            )
+        except _ArtifactIntegrityError as exc:
+            local_error = exc
+        else:
+            log_payload_flow(
+                "object_ref_resolved",
+                materialize_as=materialized,
+                summary=summarize_payload_flow_value(resolved),
+                worker_dataref_materialize_ms=(time.perf_counter() - materialize_started_at) * 1000.0,
+            )
+            return resolved
     if get_dataref_resolution() == "remote_fetch":
         targets = _data_ref_remote_targets(data_ref)
         failures: list[tuple[str, BaseException]] = []
@@ -1037,7 +1083,7 @@ def _resolve_single_data_ref(ref: DataRef | object, *, object_dir: str) -> Any:
             resolved = _materialize_object_artifact(
                 artifact,
                 materialize_as=materialized,
-                root=root,
+                target_path=target_path,
             )
             log_payload_flow(
                 "object_ref_resolved",
@@ -1050,16 +1096,29 @@ def _resolve_single_data_ref(ref: DataRef | object, *, object_dir: str) -> Any:
         if failures:
             detail = "; ".join(f"{target}: {exc}" for target, exc in failures)
             raise ObjectResolutionError(f"remote fetch failed for {data_ref.object_id}: {detail}") from failures[-1][1]
+    if local_error is not None:
+        raise local_error
     raise ObjectResolutionError(f"object not found on node: {data_ref.object_id}")
 
 
-def _resolve_object_refs_in_payload(payload: Any, *, object_dir: str) -> Any:
+def _remove_input_copy(path: Path) -> None:
+    # An open file on Windows must not turn a completed task into a retry.
+    with contextlib.suppress(OSError):
+        path.unlink(missing_ok=True)
+
+
+def _resolve_object_refs_in_payload(
+    payload: Any, *, object_dir: str, cleanup: Optional[contextlib.ExitStack] = None,
+) -> Any:
     data_store = _data_store_for_object_dir(object_dir)
 
     def _resolve(value: Any) -> Any:
         data_ref = maybe_data_ref(value)
         if data_ref is not None:
-            return data_store.resolve_data_ref(data_ref)
+            resolved = data_store.resolve_data_ref(data_ref)
+            if cleanup is not None and isinstance(resolved, Path) and resolve_data_ref_materialize_as(data_ref) == "path":
+                cleanup.callback(_remove_input_copy, resolved)
+            return resolved
         if isinstance(value, dict):
             from pycloud_parallel.data.ref import data_ref_from_payload, is_data_ref_payload
 

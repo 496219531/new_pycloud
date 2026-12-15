@@ -9,7 +9,7 @@ import threading
 import uuid
 from typing import Dict, List, Optional, Tuple
 
-from pycloud_parallel.controlplane.job_queue import JobQueueManager
+from pycloud_parallel.controlplane.job_queue import JobConflictError, JobQueueManager
 from pycloud_parallel.controlplane.policy_profile import get_default_policy_id_for_binding
 
 
@@ -110,7 +110,10 @@ class JobOrchestratorModule:
             str((payload or {}).get("task_serialization_mode", "") or ""),
             bool((payload or {}).get("reset_pool", False)),
         )
-        state = self.job_queue.submit_job(dict(payload or {}), auth_token=token)
+        try:
+            state = self.job_queue.submit_job(dict(payload or {}), auth_token=token)
+        except JobConflictError as exc:
+            return 409, {"ok": False, "error": str(exc)}
         return 200, {"ok": True, "job": state.as_dict()}
 
     def get_job_status(self, job_id: str, *, include_details: bool = False) -> Tuple[int, Dict[str, object]]:

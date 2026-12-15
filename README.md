@@ -32,7 +32,7 @@ pip install pycloud-parallel
 
 ## 长任务的超时设置
 
-`JobQueue.submit()` 的 `submit_timeout_sec` 控制每次远程子任务提交 RPC，默认 60 秒。`result_timeout_sec` 控制子任务连续没有返回结果的时间，默认 600 秒。首批生成、编码和提交完成后开始等待，收到结果并补发任务后重新计时。直接调用 `TaskPool.imap_unordered()` 时，这两项默认取该调用的 `timeout_sec`。
+`JobQueue.submit()` 的 `submit_timeout_sec` 控制每次远程子任务提交 RPC，默认 60 秒。`result_timeout_sec` 控制子任务连续没有返回结果的时间，默认 600 秒。首批生成、编码和提交完成后开始等待，下载并交付当前批次后，从调用方继续请求下一项时重新计时。下载和调用方处理数据的时间不计入这段等待。直接调用 `TaskPool.imap_unordered()` 时，这两项默认取该调用的 `timeout_sec`。
 
 ```python
 response = client.submit(
@@ -49,7 +49,17 @@ terminal = client.wait_for_terminal(job_id, timeout_sec=None)
 
 无结果超时默认报告失败。对允许重复执行的子任务，可以显式设置 `retry_on_result_timeout=True` 并设置正数 `max_infra_retries`，允许在原任务仍可能运行时重投一次。基础设施故障重试另受 `max_infra_retries` 控制。
 
-`wait_for_results(expected_count=N)` 和 `wait_for_data(expected_count=N)` 收集不足时抛出 `TimeoutError`，已取到的数据可从异常的 `partial_results` 获取。Service 单次调用使用调用级超时，进程池流式调用按相邻输出之间的空闲时间计时。
+`wait_for_results(expected_count=N)` 和 `wait_for_data(expected_count=N)` 收集不足时抛出 `TimeoutError`，已取到的数据可从异常的 `partial_results` 获取。`collect_data(raise_on_error=True)` 中途失败时，异常的 `partial_results` 保留已收集的 `(task_id, data)`，可以在同一会话继续取回其余结果。Service 单次调用使用调用级超时，进程池流式调用按相邻输出之间的空闲时间计时。
+
+### 断线恢复与取消
+
+提交长作业时，可以给 `JobQueue.submit(job_id=..., source=...)` 指定业务唯一 ID。只要编排器仍保留这条记录，同一客户端使用相同凭据和参数重试会返回原作业。重复 ID 的所有者或内容冲突时会拒绝提交。取消运行中的作业后，用原 ID 查询终态。取消请求由调度线程在提交和轮询之间处理，已经执行的业务操作可能已产生副作用。
+
+新版 TaskPool 与节点配合使用时，节点会在内存中保留一批待确认结果。拉取响应丢失后，客户端可以使用同一游标重取。提前退出 `iter_results()` 后，可以在同一会话继续收集剩余结果。节点或客户端进程重启会清空各自的内存状态。
+
+TaskPool 下载结果遇到超时或连接中断时，会用原引用自动重试一次。若仍失败，可在同一会话再次调用 `collect_data()`，或用 `collect_results()` 取回原始结果。`wait_for_data()` 因下载失败抛出异常时，已成功收集的数据保存在 `partial_results` 中。
+
+节点接收任务时会预留结果队列位置。结果积压达到每个池 20,000 条的默认上限时，新任务会收到 `ERROR_CODE_QUEUE_FULL`。使用 `submit_payloads()` 时可先收集已接受任务的结果，再提交被拒绝的部分。若收到 `acceptance unknown`，表示提交应答在传输中丢失，原任务可能已开始执行。
 
 ## 当前架构
 
@@ -146,7 +156,9 @@ TaskPool / Service 两条执行链路的结果返回当前是自动分流的：
    - 落到 node 本地 `objects/`
    - 返回 `DataRef`
 
-高层 Python API 会自动帮你下载并还原 `DataRef` 指向的大结果。
+高层 Python API 会自动帮你下载并还原 `DataRef` 指向的大结果。收到文件类型的 `Path` 时，本地调用也会拿到独立副本。可以安全地修改副本，用完后请调用 `path.unlink(missing_ok=True)` 或将文件移到需要保存的位置。
+
+如果提前结束 `imap_unordered()`，请关闭迭代器（例如使用 `contextlib.closing`）。在同一个 `TaskPool` 里调用 `collect_data()` 可以继续获取尚未交付的结果，包括下载失败的成功任务。已交付的数据不会再次返回。这些待取回执仅保存在当前会话内。
 
 如果你明确知道结果会很大，建议业务侧主动返回“小摘要 + 对象引用”，不要依赖超大 inline 返回。
 
@@ -162,6 +174,8 @@ if job.get("final_result_ref"):
 ```
 
 `result_chunks` 按接收顺序排列，`job["results"]` 包含最后一批仍然内联的记录。没有自定义聚合逻辑时，`final_result_from_rows` 表示可从这些记录重建默认汇总。含有嵌套表格、数组的溢出结果使用 `resultbundle` 文件；下载为业务对象时由客户端自动还原。调用方指定的文件在长度和可用的 SHA-256 摘要校验通过后发布。
+
+如果多个作业共用同一输入引用，在最后一个使用者开始释放引用后，新的提交需要重新暂存输入并使用新的 `ref_id`。
 
 ### GC 约定
 
@@ -188,8 +202,10 @@ pycloudctl gc --scope all --older-than-hours 168
    - 按 `codes/<storage_key>/meta.json` 的 `last_at`
    - 超过阈值就删整个 code scope
 2. `objects`
-   - 被“当前 globals 版本”引用的对象保留
+   - 保留本地仍有固定引用的对象和当前 globals 版本使用的对象
+   - 指定 `--target` 时也保留注册中心的活跃引用。查询失败或结果可能被截断时停止回收
    - 其他对象按 `last_at` 超时删除
+   - 压缩时先分块校验并写入新分段，再逐个切换元数据。中断后可重新运行 GC。压缩期间需要额外磁盘空间来保存新分段
 3. `all`
    - 先回收 `codes`
    - 再基于剩余 code scope 扫描当前 globals 引用

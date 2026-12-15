@@ -5065,8 +5065,7 @@ class TestOwnerServiceFacade:
             assert sorted(group.sessions) == ["node-a-inst", "node-b-inst"]
             assert sorted(create_wait_ready) == [True, True]
         finally:
-            for client in group._clients.values():  # noqa: SLF001
-                client.close()
+            group.close()
 
     def test_deploy_create_with_terminal_initial_heartbeat_does_not_count_as_success(self, tmp_path):
         from pycloud_parallel.execution.service_session import Service

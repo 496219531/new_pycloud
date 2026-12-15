@@ -26,7 +26,7 @@ class InMemoryResultHook:
     """默认的内存结果钩子。
 
     使用有界队列存储每个客户端的结果，避免无限内存增长。
-    当队列满时，丢弃最旧的结果。
+    节点接受任务前先预留结果位置。已发送、待确认的批次单独保留。
 
     Attributes:
         _lock: 线程锁
@@ -41,48 +41,41 @@ class InMemoryResultHook:
         self._cv = threading.Condition(self._lock)
         self._per_client_limit = max(1, per_client_limit)
         self._queues: Dict[str, Deque[QueuedResult]] = defaultdict(deque)
+        self._reserved: Dict[str, set[str]] = defaultdict(set)
         self._seq = 0
+        # Retain one delivered batch per pool until its cursor is acknowledged.
+        self._unacked: Dict[str, Tuple[List[pb2.TaskResult], str]] = {}
 
-    def _next_seq(self) -> int:
-        """生成下一个序列号。
+    def reserve(self, client_id: str, task_id: str) -> bool:
+        """Reserve before dispatch, including tasks that have yet to start."""
+        with self._lock:
+            reserved = self._reserved[client_id]
+            if len(self._queues[client_id]) + len(reserved) >= self._per_client_limit:
+                return False
+            reserved.add(task_id)
+            return True
 
-        Returns:
-            int: 新的序列号
-        """
-        self._seq += 1
-        return self._seq
+    def discard_reservation(self, client_id: str, task_id: str) -> None:
+        with self._lock:
+            if client_id in self._reserved:
+                self._reserved[client_id].discard(task_id)
 
     def on_result(self, client_id: str, item: QueuedResult) -> None:
-        """处理单个完成的任务结果。
-
-        Args:
-            client_id: 客户端 ID
-            item: 队列结果项
-        """
-        with self._cv:
-            if int(item.seq or 0) <= 0:
-                item = QueuedResult(seq=self._next_seq(), result=item.result)
-            q = self._queues[client_id]
-            if len(q) >= self._per_client_limit:
-                q.popleft()
-            q.append(item)
-            self._cv.notify_all()
+        self._enqueue(client_id, item.result, item.seq)
 
     def push(self, client_id: str, result: pb2.TaskResult) -> int:
-        """推送一个结果到队列。
+        return self._enqueue(client_id, result, 0)
 
-        Args:
-            client_id: 客户端 ID
-            result: 任务结果
-
-        Returns:
-            int: 分配的序列号
-        """
+    def _enqueue(self, client_id: str, result: pb2.TaskResult, seq: int) -> int:
         with self._cv:
-            seq = self._next_seq()
             q = self._queues[client_id]
-            if len(q) >= self._per_client_limit:
-                q.popleft()
+            reserved = self._reserved[client_id]
+            if result.task_id not in reserved and len(q) + len(reserved) >= self._per_client_limit:
+                raise BufferError("result queue is full")
+            reserved.discard(result.task_id)
+            if not seq or seq <= 0:
+                seq = self._seq + 1
+            self._seq = max(self._seq, seq)
             q.append(QueuedResult(seq=seq, result=result))
             self._cv.notify_all()
             return seq
@@ -107,39 +100,40 @@ class InMemoryResultHook:
             Tuple[List[pb2.TaskResult], str]: (结果列表, 下一个游标)
         """
         timeout = max(0.0, wait_ms / 1000.0)
-        try:
-            cursor_seq = int(str(cursor or "0") or "0")
-        except Exception:
-            cursor_seq = 0
-
+        cursor = str(cursor or "")
+        reliable = cursor.startswith("ack:")
         with self._cv:
-            if not self._has_new_locked(client_id, cursor_seq) and timeout > 0:
-                self._cv.wait(timeout=timeout)
+            previous = self._unacked.get(client_id)
+            if cursor.startswith("finish:"):
+                if previous and cursor == "finish:" + previous[1]:
+                    del self._unacked[client_id]
+                return [], ""
+            if previous and reliable:
+                if cursor != previous[1]:
+                    return previous
+                del self._unacked[client_id]
 
+            if timeout:
+                self._cv.wait_for(
+                    lambda: bool(self._queues.get(client_id)) or client_id in self._unacked,
+                    timeout=timeout,
+                )
+            # A second request can arrive while the first one is long polling.
+            if reliable and client_id in self._unacked:
+                return self._unacked[client_id]
             q = self._queues[client_id]
-            out: List[pb2.TaskResult] = []
+            out = []
             last_seq = 0
             max_items = max(1, limit)
             while q and len(out) < max_items:
                 item = q.popleft()
                 out.append(item.result)
                 last_seq = item.seq
+            if reliable and out:
+                batch = (out, f"ack:{last_seq}")
+                self._unacked[client_id] = batch
+                return batch
             return out, str(last_seq)
-
-    def _has_new_locked(self, client_id: str, seq: int) -> bool:
-        """检查是否有新结果（需要在锁内调用）。
-
-        Args:
-            client_id: 客户端 ID
-            seq: 起始序列号
-
-        Returns:
-            bool: 是否有新结果
-        """
-        q = self._queues.get(client_id)
-        if not q:
-            return False
-        return q[-1].seq > seq
 
     def clear_client(self, client_id: str) -> None:
         """清除客户端的结果队列。
@@ -149,3 +143,6 @@ class InMemoryResultHook:
         """
         with self._cv:
             self._queues.pop(client_id, None)
+            self._reserved.pop(client_id, None)
+            self._unacked.pop(client_id, None)
+            self._cv.notify_all()

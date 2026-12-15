@@ -8,6 +8,7 @@ import hashlib
 import logging
 import json
 import pickle
+import sys
 from typing import Any, Optional, Sequence
 
 from google.protobuf import struct_pb2
@@ -89,9 +90,9 @@ def summarize_payload_flow_value(value: Any) -> str:
     if isinstance(value, timedelta):
         return f"timedelta(seconds={value.total_seconds()})"
 
-    try:
-        import pandas as pd
-
+    # A diagnostic summary should never import a heavy optional dependency.
+    pd = sys.modules.get("pandas")
+    if pd is not None and hasattr(pd, "DataFrame"):
         if isinstance(value, pd.DataFrame):
             return (
                 f"DataFrame(shape={value.shape}, "
@@ -108,16 +109,10 @@ def summarize_payload_flow_value(value: Any) -> str:
             return f"Timestamp({value.isoformat()})"
         if isinstance(value, pd.Timedelta):
             return f"Timedelta({value.isoformat()})"
-    except ImportError:
-        pass
 
-    try:
-        import numpy as np
-
-        if isinstance(value, np.ndarray):
-            return f"ndarray(shape={value.shape}, dtype={value.dtype})"
-    except ImportError:
-        pass
+    np = sys.modules.get("numpy")
+    if np is not None and isinstance(value, getattr(np, "ndarray", ())):
+        return f"ndarray(shape={value.shape}, dtype={value.dtype})"
 
     if isinstance(value, (str, int, float, bool)):
         return f"{type(value).__name__}({value!r})"

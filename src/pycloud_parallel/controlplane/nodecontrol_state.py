@@ -88,6 +88,7 @@ from pycloud_parallel.controlplane.node.filesystem import (
 from pycloud_parallel.controlplane.node.object_meta import (
     _cleanup_orphan_segment_file,
     _load_object_meta,
+    _object_guard,
     _pin_object_meta,
     _release_object_meta_pin,
     _write_object_meta,
@@ -96,6 +97,7 @@ from pycloud_parallel.controlplane.node.results import (
     _append_file_to_segment,
     _append_bytes_to_segment,
     _artifact_exists,
+    _artifact_matches_content,
     _object_artifact_from_meta,
     _resolve_single_data_ref,
     _store_result_dataframe,
@@ -341,7 +343,6 @@ class NodeControlState(NodeRuntimeBase):
         self._task_pool_worker_reserved = 0
         self._last_resource_liveness_refresh_at = 0.0
         self._code_write_locks: Dict[str, threading.Lock] = {}
-        self._object_write_locks: Dict[str, threading.Lock] = {}
         self._artifact_method_cache: Dict[Tuple[str, str, str, Tuple[str, ...], Tuple[str, ...], str, str], Dict[str, Tuple[str, str]]] = {}
         self._code_last_at_touch_lock = threading.Lock()
         self._code_last_at_touch_times: Dict[str, float] = {}
@@ -1588,7 +1589,7 @@ class NodeControlState(NodeRuntimeBase):
         normalized_ref_id = str(ref_id or "").strip()
         if not normalized_ref_id:
             raise ValueError("ref_id is required")
-        with self._lock:
+        with _object_guard(self._object_dir, normalized), self._lock:
             artifact = self._objects.get(normalized)
             fallback_path = None
             if artifact is None:
@@ -1596,16 +1597,16 @@ class NodeControlState(NodeRuntimeBase):
                 if meta:
                     artifact = _object_artifact_from_meta(self._object_dir, object_id=normalized, meta=meta)
                     self._objects[normalized] = artifact
-            if artifact is not None:
-                fallback_path = _path(artifact.path) if artifact.path else _path(artifact.segment_path or "")
+            if artifact is not None and artifact.storage_backend == "file":
+                fallback_path = _path(artifact.path)
             return _pin_object_meta(self._object_dir, object_id=normalized, ref_id=normalized_ref_id, fallback_path=fallback_path)
 
     def release_object(self, object_id: str, *, ref_id: str = "") -> bool:
         normalized = normalize_object_id(object_id)
         normalized_ref_id = str(ref_id or "").strip()
-        with self._lock:
+        with _object_guard(self._object_dir, normalized), self._lock:
             existing = self._objects.get(normalized)
-            if existing is None:
+            if existing is None or existing.storage_backend == "segment":
                 meta = _load_object_meta(self._object_dir, object_id=normalized)
                 if not meta:
                     return False
@@ -1771,7 +1772,9 @@ class NodeControlState(NodeRuntimeBase):
         normalized = normalize_object_id(object_id)
         with self._lock:
             artifact = self._objects.get(normalized)
-            if artifact is not None and _artifact_exists(artifact):
+            # A worker can repair a record at a new offset in the same segment.
+            # The file's existence alone does not validate a cached offset.
+            if artifact is not None and artifact.storage_backend == "file" and _artifact_exists(artifact):
                 return artifact
         meta = _load_object_meta(self._object_dir, object_id=normalized)
         if meta:
@@ -2291,15 +2294,6 @@ class NodeControlState(NodeRuntimeBase):
                 self._code_write_locks[key] = lock
             return lock
 
-    def _get_object_write_lock(self, object_id: str) -> threading.Lock:
-        key = str(object_id or "").strip()
-        with self._lock:
-            lock = self._object_write_locks.get(key)
-            if lock is None:
-                lock = threading.Lock()
-                self._object_write_locks[key] = lock
-            return lock
-
     def task_pool(self, pool_id: str) -> TaskPoolState:
         normalized = str(pool_id or "").strip()
         with self._lock:
@@ -2590,16 +2584,11 @@ class NodeControlState(NodeRuntimeBase):
             raise ValueError(f"uploaded object missing: {uploaded_path}")
 
         normalized_format = normalize_object_format(format, source_name=uploaded_path, default="bin")
-        object_lock = self._get_object_write_lock(actual_object_id)
-        with object_lock:
-            with self._lock:
-                existing = self._objects.get(actual_object_id)
-                if existing is not None and _artifact_exists(existing):
-                    return existing, True
+        with _object_guard(self._object_dir, actual_object_id):
             meta = _load_object_meta(self._object_dir, object_id=actual_object_id)
             if meta:
                 artifact = _object_artifact_from_meta(self._object_dir, object_id=actual_object_id, meta=meta)
-                if _artifact_exists(artifact):
+                if artifact.size_bytes == size_bytes and _artifact_matches_content(artifact):
                     with self._lock:
                         self._objects[actual_object_id] = artifact
                     return artifact, True
@@ -2633,31 +2622,6 @@ class NodeControlState(NodeRuntimeBase):
 
             final_path = object_storage_path(self._object_dir, object_id=actual_object_id, fmt=normalized_format)
             final_path.parent.mkdir(parents=True, exist_ok=True)
-            if final_path.exists():
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
-                _write_object_meta(
-                    self._object_dir,
-                    object_id=actual_object_id,
-                    fmt=normalized_format,
-                    size_bytes=max(0, int(size_bytes)),
-                    created_at=now,
-                    last_at=now,
-                )
-                artifact = ObjectArtifact(
-                    object_id=actual_object_id,
-                    path=str(final_path),
-                    format=normalized_format,
-                    size_bytes=max(0, int(size_bytes)),
-                    created_at=now,
-                    storage_backend="file",
-                )
-                with self._lock:
-                    self._objects[actual_object_id] = artifact
-                return artifact, True
-
             os.replace(str(tmp_path), str(final_path))
             _write_object_meta(
                 self._object_dir,
@@ -4418,6 +4382,15 @@ class NodeControlState(NodeRuntimeBase):
                         )
                     )
                     continue
+                if not self._pool_result_hook.reserve(normalized_pool_id, task_id):
+                    rejected.append(
+                        pb2.TaskRejected(
+                            task_id=task_id,
+                            code=pb2.ERROR_CODE_QUEUE_FULL,
+                            message="result queue full; collect outstanding results before submitting more tasks",
+                        )
+                    )
+                    continue
                 self._pool_task_reserved_ids.add(task_id)
                 reserved_items.append(item)
                 node_queue_occupancy += 1
@@ -4487,6 +4460,7 @@ class NodeControlState(NodeRuntimeBase):
                     current_pool = self._task_pools.get(normalized_pool_id)
                     if current_pool is None:
                         self._pool_task_reserved_ids.discard(task_id)
+                        self._pool_result_hook.discard_reservation(normalized_pool_id, task_id)
                         rejected.append(
                             pb2.TaskRejected(
                                 task_id=task_id,
@@ -4497,6 +4471,7 @@ class NodeControlState(NodeRuntimeBase):
                         continue
                     if current_pool.status != "RUNNING":
                         self._pool_task_reserved_ids.discard(task_id)
+                        self._pool_result_hook.discard_reservation(normalized_pool_id, task_id)
                         rejected.append(
                             pb2.TaskRejected(
                                 task_id=task_id,
@@ -4510,6 +4485,7 @@ class NodeControlState(NodeRuntimeBase):
                     self._active_pool_task_ids.add(task_id)
             except Exception as exc:
                 with self._cv:
+                    self._pool_result_hook.discard_reservation(normalized_pool_id, task_id)
                     self._pool_task_reserved_ids.discard(task_id)
                     current = self._pool_tasks.get(task_id)
                     if record is not None and current is record:
@@ -4548,6 +4524,7 @@ class NodeControlState(NodeRuntimeBase):
                 )
             except Exception as exc:
                 with self._cv:
+                    self._pool_result_hook.discard_reservation(normalized_pool_id, task_id)
                     current = self._pool_tasks.get(task_id)
                     if current is record:
                         self._pool_tasks.pop(task_id, None)

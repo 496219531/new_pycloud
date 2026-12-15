@@ -31,7 +31,7 @@ from pycloud_parallel.controlplane.data_registry import ResolvedDataRef
 from pycloud_parallel.controlplane.data_plane_http import DataPlaneHttpApp
 from pycloud_parallel.controlplane.gateway_http import GatewayHttpApp
 from pycloud_parallel.controlplane.http_gateway import StreamingHttpResponse
-from pycloud_parallel.controlplane.job_queue import JobQueueManager
+from pycloud_parallel.controlplane.job_queue import JobConflictError, JobQueueManager
 from pycloud_parallel.controlplane.netutil import resolve_public_host
 from pycloud_parallel.controlplane.node_capability import NodeCapability
 from pycloud_parallel.controlplane.node_control_client import NodeControlClient
@@ -1694,6 +1694,58 @@ class InfoCenterHttpServer:
         self._thread: Optional[threading.Thread] = None
         self.base_url = ""
 
+        self._cleanup_stop = threading.Event()
+        self._cleanup_thread: Optional[threading.Thread] = None
+        self._retry_lock = threading.Lock()
+        self._pending_unpins = set()
+
+    def _unpin(self, address: str, object_id: str, ref_id: str) -> None:
+        try:
+            with NodeControlClient(address, timeout_sec=0.5) as client:
+                client.release_object_ref(object_id=object_id, ref_id=ref_id)
+        except Exception as exc:
+            if getattr(exc.__cause__ or exc, "code", None) == 404:
+                return  # An earlier attempt already removed the pin.
+            with self._retry_lock:
+                self._pending_unpins.add((address, object_id, ref_id))
+
+    @staticmethod
+    def _replica_addresses(entry: DataRegistryEntry) -> List[str]:
+        addresses = [str(item["control_addr"]) for item in entry.replicas if item.get("control_addr")]
+        if not addresses and entry.control_addr:
+            addresses.append(entry.control_addr)
+        return list(dict.fromkeys(addresses))
+
+    def _pin_replicas(self, entry: DataRegistryEntry) -> None:
+        strict = entry.ref_id.startswith(("job-input-", "job-result-"))
+        addresses = self._replica_addresses(entry)
+        if strict and not addresses:
+            raise ValueError("job reference requires a storage replica")
+        for index, address in enumerate(addresses):
+            try:
+                with NodeControlClient(address, timeout_sec=0.5) as client:
+                    if not client.pin_object(object_id=entry.storage_id, ref_id=entry.ref_id):
+                        raise RuntimeError("object missing on storage replica")
+            except Exception as exc:
+                if strict:
+                    # Include the failed request: its acknowledgement could have been lost.
+                    for attempted in addresses[:index + 1]:
+                        self._unpin(attempted, entry.storage_id, entry.ref_id)
+                    raise RuntimeError("could not pin job data on storage replica") from exc
+
+    def _release_replicas(self, entry: DataRegistryEntry) -> None:
+        for address in self._replica_addresses(entry):
+            self._unpin(address, entry.storage_id or entry.ref_id, entry.ref_id)
+
+    def _clean_job_refs(self) -> None:
+        while not self._cleanup_stop.wait(2):
+            with self._retry_lock:
+                retries, self._pending_unpins = self._pending_unpins, set()
+            for entry in self.state.take_expired_job_refs():
+                self._release_replicas(entry)
+            for args in retries:
+                self._unpin(*args)
+
     def start(self) -> None:
         if self._server is not None:
             return
@@ -1851,6 +1903,7 @@ class InfoCenterHttpServer:
                         ref_payload = payload.get("ref")
                         entry = state.register_data_ref_record(
                             ref=coerce_data_ref(ref_payload),
+                            pin_job_ref=self.server_ref._pin_replicas,
                             ttl_sec=max(1, int(payload.get("ttl_sec", 3600) or 3600)),
                             node_id=str(payload.get("node_id", "") or "").strip(),
                             node_instance_id=str(payload.get("node_instance_id", "") or "").strip(),
@@ -1859,24 +1912,14 @@ class InfoCenterHttpServer:
                             locator_token=str(payload.get("locator_token", "") or "").strip(),
                             replicas=list(payload.get("replicas") or ()),
                         )
+                    except RuntimeError as exc:
+                        self._send_json(503, {"ok": False, "error": str(exc)})
+                        return
                     except Exception as exc:
                         self._send_json(400, {"ok": False, "error": str(exc)})
                         return
-                    pin_targets = list(entry.replicas or ())
-                    if not pin_targets and str(entry.control_addr or "").strip():
-                        pin_targets = [{"control_addr": str(entry.control_addr or "").strip()}]
-                    for item in pin_targets:
-                        control_addr = str(item.get("control_addr", "") or "").strip()
-                        if not control_addr:
-                            continue
-                        try:
-                            with NodeControlClient(control_addr, timeout_sec=0.5) as client:
-                                client.pin_object(
-                                    object_id=str(entry.storage_id or entry.ref_id or ""),
-                                    ref_id=str(entry.ref_id or ""),
-                                )
-                        except Exception:
-                            continue
+                    if not entry.ref_id.startswith(("job-input-", "job-result-")):
+                        self.server_ref._pin_replicas(entry)
                     self._send_json(200, {"ok": True, "entry": _serialize_data_registry_entry(entry)})
                     return
                 if parsed.path == "/data/touch":
@@ -1898,29 +1941,10 @@ class InfoCenterHttpServer:
                     if payload is None:
                         return
                     ref_id = str(payload.get("ref_id", "") or "").strip()
-                    try:
-                        entry = state.resolve_data_ref_record(ref_id)
-                    except KeyError:
-                        self._send_json(404, {"ok": False, "error": "data ref not found"})
-                        return
-                    released = state.release_data_ref_record(ref_id)
-                    if released:
-                        release_targets = list(entry.replicas or ())
-                        if not release_targets and str(entry.control_addr or "").strip():
-                            release_targets = [{"control_addr": str(entry.control_addr or "").strip()}]
-                        for item in release_targets:
-                            control_addr = str(item.get("control_addr", "") or "").strip()
-                            if not control_addr:
-                                continue
-                            try:
-                                with NodeControlClient(control_addr, timeout_sec=0.5) as client:
-                                    client.release_object_ref(
-                                        object_id=str(entry.storage_id or entry.ref_id or ""),
-                                        ref_id=str(entry.ref_id or ""),
-                                    )
-                            except Exception:
-                                continue
-                    self._send_json(200, {"ok": True, "released": bool(released)})
+                    entry = state.pop_data_ref_record(ref_id)
+                    if entry is not None:
+                        self.server_ref._release_replicas(entry)
+                    self._send_json(200, {"ok": True, "released": entry is not None})
                     return
                 if parsed.path == "/jobs/submit":
                     if self.server_ref.job_queue is None:
@@ -1929,7 +1953,11 @@ class InfoCenterHttpServer:
                     payload = self._read_json()
                     if payload is None:
                         return
-                    job = self.server_ref.job_queue.submit_job(payload)
+                    try:
+                        job = self.server_ref.job_queue.submit_job(payload)
+                    except JobConflictError as exc:
+                        self._send_json(409, {"ok": False, "error": str(exc)})
+                        return
                     self._send_json(200, {"ok": True, "job": job.as_dict()})
                     return
                 if len(parts) == 3 and parts[0] == "jobs" and parts[2] == "cancel":
@@ -2419,6 +2447,9 @@ class InfoCenterHttpServer:
         self._server.pycloud_owner = self  # type: ignore[attr-defined]
         self._thread = threading.Thread(target=self._server.serve_forever, name="infocenter-http", daemon=True)
         self._thread.start()
+        self._cleanup_stop.clear()
+        self._cleanup_thread = threading.Thread(target=self._clean_job_refs, name="infocenter-ref-cleanup", daemon=True)
+        self._cleanup_thread.start()
         public_host = resolve_public_host(host)
         actual_port = int(self._server.server_address[1])
         self.base_url = f"http://{public_host}:{actual_port}"
@@ -2437,6 +2468,9 @@ class InfoCenterHttpServer:
         del grace
         if self.job_queue is not None:
             self.job_queue.close()
+        self._cleanup_stop.set()
+        if self._cleanup_thread is not None:
+            self._cleanup_thread.join(timeout=2)
         if self._server is not None:
             self._server.shutdown()
             self._server.server_close()

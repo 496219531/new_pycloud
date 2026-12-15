@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import errno
+import http.client
 import socket
 from enum import Enum
 from typing import Any, Iterator, Tuple
@@ -262,6 +263,14 @@ def is_transport_timeout(error: BaseException) -> bool:
     return any(isinstance(cause, (TimeoutError, socket.timeout)) for cause in _iter_error_chain(error))
 
 
+def is_interrupted_response(error: BaseException) -> bool:
+    """The peer may have processed the request before the response was lost."""
+    return any(
+        isinstance(cause, (ConnectionResetError, ConnectionAbortedError, EOFError, http.client.IncompleteRead))
+        for cause in _iter_error_chain(error)
+    )
+
+
 def _is_transient_network_error(error_or_message: Any, text: str) -> bool:
     if _has_marker(text, _TRANSIENT_NETWORK_MARKERS):
         return True
@@ -285,4 +294,5 @@ __all__ = [
     "is_retryable_compensation_failure",
     "is_terminal_heartbeat_error",
     "is_transport_timeout",
+    "is_interrupted_response",
 ]

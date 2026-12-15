@@ -197,6 +197,13 @@ def estimate_payload_inline_size(value: Any) -> int:
         except OSError:
             pass
         return len(str(value).encode("utf-8")) + 16
+    if isinstance(value, dict):
+        total = 2
+        for key, item in value.items():
+            total += estimate_payload_inline_size(key) + estimate_payload_inline_size(item) + 4
+        return total
+    if isinstance(value, (list, tuple, set)):
+        return 2 + sum(estimate_payload_inline_size(item) + 2 for item in value)
     try:
         import numpy as np
 
@@ -213,13 +220,6 @@ def estimate_payload_inline_size(value: Any) -> int:
             return int(value.memory_usage(index=True, deep=True))
     except ImportError:
         pass
-    if isinstance(value, dict):
-        total = 2
-        for key, item in value.items():
-            total += estimate_payload_inline_size(key) + estimate_payload_inline_size(item) + 4
-        return total
-    if isinstance(value, (list, tuple, set)):
-        return 2 + sum(estimate_payload_inline_size(item) + 2 for item in value)
     return len(type(value).__name__.encode("utf-8")) + 64
 
 
