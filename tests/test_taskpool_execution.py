@@ -3559,7 +3559,7 @@ def test_task_pool_repeated_zero_alive_disconnect_blacklists_node_instance(monke
         session.close()
 
 
-def test_task_pool_repeated_owner_node_disconnect_blacklists_node_instance(monkeypatch) -> None:
+def test_task_pool_repeated_network_disconnect_still_allows_recovery(monkeypatch) -> None:
     from pycloud_parallel import TaskPool
 
     pool = SimpleNamespace(
@@ -3588,10 +3588,12 @@ def test_task_pool_repeated_owner_node_disconnect_blacklists_node_instance(monke
         now[0] += 1800.0
         session._record_heartbeat_failure("node-1", pool, TimeoutError("cannot connect again"))  # noqa: SLF001
 
-        assert "node-1" in session._create_failure_node_blacklist  # noqa: SLF001
-        assert "repeat owner-node disconnect" in session._create_failure_node_blacklist["node-1"]  # noqa: SLF001
-        assert "node-1" not in session._active_replica_snapshot()  # noqa: SLF001
-        assert "node-1" in session._terminal_replica_ids  # noqa: SLF001
+        assert "node-1" not in session._create_failure_node_blacklist
+        assert "node-1" not in session._active_replica_snapshot()
+        assert "node-1" in session._retry_probe_replica_snapshot()
+        session._mark_replica_heartbeat_success("node-1", pool)
+        assert "node-1" in session._active_replica_snapshot()
+        assert "node-1" not in session._retry_probe_replica_snapshot()
     finally:
         session.close()
 

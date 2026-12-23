@@ -1810,10 +1810,16 @@ class HttpNodeControlClient:
         return _parse_message(pb2.SubmitTasksResponse, data)
 
     def pull_pool_results(self, *, pool_id: str, pool_token: str, limit: int = 100, wait_ms: int = 0, cursor: str = "") -> pb2.PullResultsResponse:
+        # ACK cursors make interrupted pulls replayable. A dead node must
+        # not block polling every healthy node for the full job RPC timeout.
+        timeout = self.timeout_sec
+        if cursor.startswith(("ack:", "finish:ack:")):
+            timeout = min(timeout, 5.0 + max(0, wait_ms) / 1000.0)
         meta, raw = self._json_to_binary_sidecar(
             "POST",
             f"/taskpools/{quote(str(pool_id), safe='')}/results-bytes",
             {"pool_token": pool_token, "limit": max(1, int(limit or 100)), "wait_ms": max(0, int(wait_ms or 0)), "cursor": cursor},
+            timeout_sec=timeout,
         )
         if not bool(meta.get("ok", False)):
             raise RuntimeError(str(meta.get("error", "pull pool results failed")))

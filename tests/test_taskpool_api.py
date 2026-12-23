@@ -111,11 +111,11 @@ def test_taskpool_after_keepalive_tick_uses_recovery_intervals() -> None:
         session._after_keepalive_tick()  # noqa: SLF001
         assert len(submitted) == 1
 
-        time.monotonic = lambda: 255.9  # type: ignore[assignment]
+        time.monotonic = lambda: 200.9  # type: ignore[assignment]
         session._after_keepalive_tick()  # noqa: SLF001
         assert len(submitted) == 1
 
-        time.monotonic = lambda: 256.1  # type: ignore[assignment]
+        time.monotonic = lambda: 201.1  # type: ignore[assignment]
         session._after_keepalive_tick()  # noqa: SLF001
         assert len(submitted) == 2
 
@@ -616,7 +616,7 @@ def test_taskpool_compensation_attaches_each_replica_before_next_create_finishes
     assert [item[0] for item in created] == ["127.0.0.1:50061", "127.0.0.1:50062"]
 
 
-def test_taskpool_compensation_submits_async_globals_without_blocking(monkeypatch) -> None:
+def test_taskpool_compensation_installs_latest_globals_before_activation(monkeypatch) -> None:
     node = InfoCenterNode(
         node_instance_id="node-inst-1",
         node_id="node-1",
@@ -629,7 +629,7 @@ def test_taskpool_compensation_submits_async_globals_without_blocking(monkeypatc
         inflight=0,
         credit=32,
     )
-    async_updates = []
+    updates = []
 
     class _FakeInfoCenter:
         def __enter__(self):
@@ -664,12 +664,13 @@ def test_taskpool_compensation_submits_async_globals_without_blocking(monkeypatc
 
     session = TaskPool(pools={}, nodes={}, task_method="run")
     session._last_managed_globals = {"value": 1}  # noqa: SLF001
-    monkeypatch.setattr(session, "update_globals", lambda _values: (_ for _ in ()).throw(AssertionError("must be async")))
-    monkeypatch.setattr(
-        session,
-        "_submit_async_update_globals",
-        lambda values, *, reason="": async_updates.append((dict(values), reason)) or True,
-    )
+    def sync_new_replica(values, targets):
+        assert not session._active_replica_snapshot()
+        assert [key for key, _ in targets] == ["node-inst-1"]
+        updates.append(dict(values))
+        return {"node-inst-1": "updated"}
+
+    monkeypatch.setattr(session, "_update_globals_targets", sync_new_replica)
     session._configure_dynamic_compensation(  # noqa: SLF001
         {
             "infocenter_target": "127.0.0.1:50051",
@@ -691,7 +692,8 @@ def test_taskpool_compensation_submits_async_globals_without_blocking(monkeypatc
     )
 
     assert session.try_compensate_replicas() == 1
-    assert async_updates == [({"value": 1}, "compensation")]
+    assert updates == [{"value": 1}]
+    assert session.globals_digests == {"node-inst-1": "updated"}
     assert "node-inst-1" in session.node_instance_ids
 
 

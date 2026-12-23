@@ -100,6 +100,9 @@ _HEARTBEAT_MARKERS = (
 
 _TRANSIENT_NETWORK_MARKERS = (
     "connection refused",
+    "connectionrefusederror",
+    "connectionabortederror",
+    "brokenpipeerror",
     "connection reset",
     "connectionreseterror",
     "connection aborted",
@@ -146,6 +149,8 @@ def classify_error(error_or_message: Any, *, resource_kind: str = "") -> ErrorCa
     text = _error_text(error_or_message)
     normalized_resource_kind = _normalize_resource_kind(resource_kind)
     if not text:
+        if _is_transient_network_error(error_or_message, text):
+            return ErrorCategory.TRANSIENT_NETWORK
         return ErrorCategory.UNKNOWN
 
     if _has_marker(text, _OLD_INSTANCE_IDENTITY_LOST_MARKERS):

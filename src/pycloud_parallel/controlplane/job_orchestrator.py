@@ -242,6 +242,24 @@ class JobOrchestratorServer:
             "render_job_detail_page": self._render_job_detail_page,
         }
 
+    def _ops_metadata(self) -> Dict[str, str]:
+        # Only report operational fields. Never send payloads, results or auth data.
+        summary = self.job_queue.summary()
+        checkpoint = summary.get("current_checkpoint") or {}
+        recent = [
+            {key: job.get(key, "") for key in ("job_id", "status", "submitted_at", "finished_at")}
+            for job in summary["recent_jobs"]
+        ]
+        return {
+            **{f"job_{key}": str(summary[key]) for key in ("waiting", "running", "terminal")},
+            **{key: str(summary[key]) for key in ("current_job_id", "current_job_status", "current_job_phase")},
+            **{f"job_{key}": str(checkpoint[key]) for key in (
+                "active_nodes", "target_nodes", "completed_tasks", "task_count", "reused_tasks"
+            ) if key in checkpoint},
+            "job_recent": json.dumps(recent, ensure_ascii=False),
+            "job_waiting_list": json.dumps(summary["waiting_jobs"], ensure_ascii=False),
+        }
+
     def start(self) -> None:
         self._stopped.clear()
         logger.info(
@@ -288,6 +306,9 @@ class JobOrchestratorServer:
             base_url=self.base_url,
             service_id=self.service_id,
         )
+        registrar = getattr(self._node, "_infocenter_registrar", None)
+        if registrar is not None:
+            registrar.ops_metadata_provider = self._ops_metadata
         request_sync = getattr(self._node, "request_infocenter_sync", None)
         if callable(request_sync):
             request_sync()

@@ -734,11 +734,12 @@ class _TaskPoolSessionBase(TaskExecutionSession):
         self._compensation_lock = threading.Lock()
         self._last_compensation_attempt_at = 0.0
         self._last_compensation_decision_log_at = 0.0
-        # Owner-side blacklist covers create failures, runtime dependency failures,
-        # zero-alive disconnects, and repeated owner-node disconnects.
+        # Transport outages must not permanently blacklist an instance.
         self._owner_node_blacklist: Dict[str, str] = {}
         self._create_failure_node_blacklist = self._owner_node_blacklist
         self._last_managed_globals: Optional[Dict[str, object]] = None
+        self._globals_update_lock = threading.Lock()
+        self._route_generations: Dict[str, int] = {}
         self._async_globals_lock = threading.Lock()
         self._async_globals_executor: Optional[ThreadPoolExecutor] = None
         self._async_globals_future: Optional[Future] = None
@@ -805,6 +806,25 @@ class _TaskPoolSessionBase(TaskExecutionSession):
     def routes(self) -> List[Dict[str, object]]:
         return self.route_summary()
 
+    def _retire_pool_receipts(self, node_id: str, reason: str) -> None:
+        # imap owns replay records and remaps them on its scheduler thread.
+        # Manual submitters have no replay payload. Report confirmed loss once,
+        # without replacing any already downloaded receipts.
+        with self._result_state_lock:
+            if self._exclusive_mode == "imap_unordered":
+                return
+            buffered = {item.task_id for _, item in self._buffered_result_items}
+            for task_id, owner in list(self._pending_task_node_ids.items()):
+                if owner != node_id or task_id in buffered:
+                    continue
+                result = self._local_failed_task_result(task_id, error_message=reason)
+                self._buffered_result_items.append((node_id, result))
+                self.node_lost_failed_tasks += 1
+
+    def _on_terminal_replica_failure(self, node_id, replica, exc):
+        if self._is_current_replica(node_id, replica):
+            self._retire_pool_receipts(node_id, str(exc))
+
     def _remove_owner_replica(self, node_key: str, *, reason: str = "", clear_failure: bool = False) -> None:
         normalized = str(node_key or "").strip()
         if not normalized:
@@ -814,6 +834,7 @@ class _TaskPoolSessionBase(TaskExecutionSession):
         with self._pool_lock:
             removed = normalized in self._pools or normalized in self.nodes
             pool = self._pools.pop(normalized, None)
+            self._retire_pool_receipts(normalized, reason or "task pool removed")
             self.nodes.pop(normalized, None)
             self._submit_breaker_states.pop(normalized, None)
             self._scheduler_state.disabled_candidates.discard(normalized)
@@ -912,6 +933,37 @@ class _TaskPoolSessionBase(TaskExecutionSession):
         self._scheduler_state.disabled_candidates.add(normalized)
         self._wake_keepalive()
 
+    def _mark_replica_heartbeat_success(self, node_id: str, replica: ExecutionReplicaHandle, *, allow_new=False) -> None:
+        recovering = allow_new or node_id in self._retry_probe_replica_snapshot()
+        super()._mark_replica_heartbeat_success(node_id, replica, allow_new=allow_new)
+        if recovering and self._is_current_replica(node_id, replica) and node_id in self._active_replica_snapshot():
+            self._mark_pool_submit_success(node_id)
+            self._route_generations[node_id] = self._route_generations.get(node_id, 0) + 1
+            logger.info("task pool route ready node_instance_id=%s pool_id=%s", node_id, getattr(replica, "pool_id", ""))
+
+    def _note_pool_disconnect(self, node_id: str, pool, error: Exception) -> None:
+        if pool is None or not self._is_current_replica(node_id, pool) or self._is_terminal_replica(node_id):
+            return
+        if self._is_terminal_heartbeat_error(node_id, pool, error):
+            self._record_terminal_heartbeat_failure(node_id, pool, error)
+            self._wake_keepalive()
+        elif classify_error(error) == ErrorCategory.TRANSIENT_NETWORK or is_interrupted_response(error):
+            if node_id not in self._retry_probe_replica_snapshot():
+                self._mark_replica_heartbeat_probe_failure(node_id, pool, error)
+                self._wake_keepalive()
+
+    def _connection_counts(self) -> Tuple[int, int]:
+        active = len(self._active_replica_snapshot())
+        target = int((self._compensation_spec or {}).get("node_count", 0) or len(self._pools))
+        return active, target
+
+    def _waiting_for_reconnect(self) -> bool:
+        if self._closed or self._hb_stop.is_set():
+            return False
+        return bool(self._retry_probe_replica_snapshot() or (
+            self._compensation_spec and self._hb_thread and self._hb_thread.is_alive()
+        ))
+
     def _after_keepalive_tick(self) -> None:
         self._maybe_submit_compensation_after_tick(
             self._compensation_spec,
@@ -992,7 +1044,7 @@ class _TaskPoolSessionBase(TaskExecutionSession):
         create_rpc_sec = 0.0
         initial_heartbeat_sec = 0.0
         route_update_sec = 0.0
-        async_update_submit_sec = 0.0
+        globals_sync_sec = 0.0
         attempted = 0
         try:
             desired = max(0, int(spec.get("node_count", 0) or 0))
@@ -1011,14 +1063,14 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                 return 0
             excluded = deployed_active | (failed - retryable_failed)
             list_started_at = time.monotonic()
-            with _infocenter_client(spec["infocenter_target"], timeout_sec=float(spec.get("timeout_sec", 600.0) or 600.0)) as infocenter:
+            with _infocenter_client(spec["infocenter_target"], timeout_sec=min(5.0, float(spec.get("timeout_sec") or 5.0))) as infocenter:
                 selected_nodes = list(
                     infocenter.select_task_nodes(
                         healthy_only=bool(spec.get("healthy_only", True)),
                         tags=list(spec.get("tags") or ()),
                         node_ids=list(spec.get("node_ids") or ()),
                         node_instance_ids=list(spec.get("node_instance_ids") or ()),
-                        node_count=desired,
+                        node_count=max(desired * 2, int(spec.get("node_limit", 100) or 100)),
                         limit=max(desired * 2, int(spec.get("node_limit", 100) or 100)),
                         require_credit=False,
                         preferred_runtime_key="",
@@ -1082,6 +1134,12 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                 candidate_node_instance_ids=candidate_node_instance_ids,
             ):
                 return 0
+            # Do not replace a reachable instance merely because one result
+            # poll failed. A new pool cannot serve the old pool's receipts.
+            with self._result_state_lock:
+                pending_nodes = set(self._pending_task_node_ids.values())
+            probing = self._retry_probe_replica_snapshot() & pending_nodes
+            candidates = [node for node in candidates if _node_instance_key_from_node(node) not in probing]
             if not candidates:
                 now_log = time.monotonic()
                 if now_log - float(self._last_compensation_decision_log_at or 0.0) >= 60.0:
@@ -1110,6 +1168,8 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                 node_key = _node_instance_key_from_node(node)
                 client = None
                 create_started_at = 0.0
+                request_ids = spec.setdefault("create_request_ids", {})
+                request_id = request_ids.setdefault(node_key, f"taskpool-compensate:{uuid.uuid4().hex}:{node_key}")
                 try:
                     target = _node_control_target_for_node(node)
                     client = _new_node_control_client(target, timeout_sec=float(spec.get("timeout_sec", 600.0) or 600.0))
@@ -1132,17 +1192,17 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                         chunk_size=max(1, int(spec.get("chunk_size", OBJECT_CHUNK_SIZE_BYTES) or OBJECT_CHUNK_SIZE_BYTES)),
                         api_token=str(spec.get("api_token", "") or ""),
                         expected_node_instance_id=node_key,
-                        create_request_id=str(
-                            spec.setdefault("create_request_ids", {}).setdefault(
-                                node_key,
-                                f"taskpool-compensate:{spec.get('owner_client_id', '')}:{spec.get('pool_name', '')}:{spec.get('create_request_namespace', '')}:{node_key}",
-                            )
-                        ),
-                        wait_ready=False,
-                        timeout_sec=float(spec.get("timeout_sec", 600.0) or 600.0),
+                        create_request_id=request_id,
+                        wait_ready=True,
+                        timeout_sec=_taskpool_create_rpc_timeout_sec(float(spec.get("timeout_sec", 600.0))),
                     )
+                    # A lost reply retries the same creation. The next outage
+                    # needs a fresh request instead of the closed pool's id.
+                    request_ids.pop(node_key, None)
                     create_rpc_sec += time.monotonic() - create_started_at
                 except Exception as exc:
+                    if "create_request_id failed" in str(exc).lower():
+                        request_ids.pop(node_key, None)
                     if create_started_at > 0.0:
                         create_rpc_sec += time.monotonic() - create_started_at
                     if client is not None:
@@ -1154,7 +1214,9 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                 return node_key, node, pool, ""
 
             added = 0
-            for node in candidates[:missing]:
+            for node in candidates:
+                if added >= missing or self._closed:
+                    break
                 attempted += 1
                 node_key, node, pool, error_message = _create_pool_on_node(node)
                 if error_message:
@@ -1184,44 +1246,59 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                     continue
                 if pool is None:
                     continue
-                with self._pool_lock:
-                    if len(self._active_replica_snapshot()) >= desired:
-                        _close_task_pool_replica(pool, reason="extra compensated task pool")
-                        with contextlib.suppress(Exception):
-                            pool._client.close()  # noqa: SLF001
-                        continue
-                    if node_key in self._pools:
-                        if node_key in active or node_key not in retryable_failed:
-                            _close_task_pool_replica(pool, reason="duplicate compensated task pool")
+                heartbeat_started_at = time.monotonic()
+                healthy = self._heartbeat_new_replica_before_activate(node_key, pool, activate=False)
+                initial_heartbeat_sec += time.monotonic() - heartbeat_started_at
+                if not healthy:
+                    _close_task_pool_replica(pool, reason="compensated task pool initial heartbeat failed")
+                    with contextlib.suppress(Exception):
+                        pool._client.close()
+                    continue
+                # Compensation runs in the background. Synchronize this pool
+                # before exposing it to an already running iterator.
+                with self._globals_update_lock:
+                    digests = {}
+                    if self._last_managed_globals:
+                        sync_started = time.monotonic()
+                        try:
+                            digests = self._update_globals_targets(self._last_managed_globals, [(node_key, pool)])
+                        except Exception as exc:
+                            self.failures[node_key] = f"compensation globals sync failed: {exc!r}"
+                            _close_task_pool_replica(pool, reason="compensation globals sync failed")
+                            with contextlib.suppress(Exception):
+                                pool._client.close()
+                            continue
+                        finally:
+                            globals_sync_sec += time.monotonic() - sync_started
+                    with self._pool_lock:
+                        if self._closed or len(self._active_replica_snapshot()) >= desired:
+                            _close_task_pool_replica(pool, reason="extra compensated task pool")
                             with contextlib.suppress(Exception):
                                 pool._client.close()  # noqa: SLF001
                             continue
-                        old_pool = self._pools.pop(node_key, None)
-                        if old_pool is not None and old_pool is not pool:
-                            _close_task_pool_replica(old_pool, reason="replace failed task pool replica")
-                            with contextlib.suppress(Exception):
-                                old_pool._client.close()  # noqa: SLF001
-                    heartbeat_started_at = time.monotonic()
-                    if not self._heartbeat_new_replica_before_activate(node_key, pool, activate=False):
-                        initial_heartbeat_sec += time.monotonic() - heartbeat_started_at
-                        _close_task_pool_replica(pool, reason="compensated task pool initial heartbeat failed")
-                        with contextlib.suppress(Exception):
-                            pool._client.close()  # noqa: SLF001
-                        continue
-                    initial_heartbeat_sec += time.monotonic() - heartbeat_started_at
-                    route_started_at = time.monotonic()
-                    self._pools[node_key] = pool
-                    self.nodes[node_key] = node
-                    self._mark_replica_heartbeat_success(node_key, pool, allow_new=True)
-                    self.failures.pop(node_key, None)
-                    self._submit_breaker_states.setdefault(node_key, CandidateBreakerState())
-                    added += 1
-                    self._wake_keepalive()
-                    route_update_sec += time.monotonic() - route_started_at
-            if added and self._last_managed_globals is not None:
-                async_update_started_at = time.monotonic()
-                self._submit_async_update_globals(dict(self._last_managed_globals), reason="compensation")
-                async_update_submit_sec += time.monotonic() - async_update_started_at
+                        if node_key in self._pools:
+                            if node_key in self._active_replica_snapshot() or node_key not in retryable_failed:
+                                _close_task_pool_replica(pool, reason="duplicate compensated task pool")
+                                with contextlib.suppress(Exception):
+                                    pool._client.close()  # noqa: SLF001
+                                continue
+                            self._retire_pool_receipts(node_key, "task pool replaced")
+                        route_started_at = time.monotonic()
+                        old_pool = self._pools.get(node_key)
+                        self._pools[node_key] = pool
+                        self.nodes[node_key] = node
+                        self.globals_digests.update(digests)
+                        self._mark_replica_heartbeat_success(node_key, pool, allow_new=True)
+                        self.failures.pop(node_key, None)
+                        self._submit_breaker_states.setdefault(node_key, CandidateBreakerState())
+                        added += 1
+                        self._wake_keepalive()
+                        route_update_sec += time.monotonic() - route_started_at
+                if old_pool is not None and old_pool is not pool:
+                    if getattr(old_pool, "pool_id", None) != getattr(pool, "pool_id", None):
+                        _close_task_pool_replica(old_pool, reason="replace failed task pool replica")
+                    with contextlib.suppress(Exception):
+                        old_pool._client.close()
             if added:
                 _emit_taskpool_notice(
                     f"dynamic compensation added={added} target_nodes={desired} "
@@ -1234,7 +1311,7 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                 logger.warning(
                     "task pool compensation slow pool_name=%s desired=%s attempted=%s added=%s "
                     "list_nodes_sec=%.3f select_candidates_sec=%.3f create_rpc_sec=%.3f "
-                    "initial_heartbeat_sec=%.3f route_update_sec=%.3f async_update_submit_sec=%.3f total_sec=%.3f",
+                    "initial_heartbeat_sec=%.3f route_update_sec=%.3f globals_sync_sec=%.3f total_sec=%.3f",
                     str(spec.get("pool_name", "") or getattr(self, "pool_name", "") or getattr(self, "job_id", "") or ""),
                     max(0, int(spec.get("node_count", 0) or 0)),
                     attempted,
@@ -1244,7 +1321,7 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                     create_rpc_sec,
                     initial_heartbeat_sec,
                     route_update_sec,
-                    async_update_submit_sec,
+                    globals_sync_sec,
                     total_sec,
                 )
             self._compensation_lock.release()
@@ -1273,7 +1350,7 @@ class _TaskPoolSessionBase(TaskExecutionSession):
             return f"{self.job_id}-task-{self._submit_seq:04d}"
 
     def _available_pool_node_ids(self) -> List[str]:
-        ordered_node_ids = [str(node_id) for node_id in self._pools.keys()]
+        ordered_node_ids = list(self._pools)
         if hasattr(self, "_active_nodes"):
             active_nodes = getattr(self, "_active_nodes", None)
             if active_nodes is getattr(self, "_active_replica_ids", None):
@@ -1621,7 +1698,7 @@ class _TaskPoolSessionBase(TaskExecutionSession):
         normalized_node_id = str(node_id or "").strip()
         if not normalized_node_id:
             return [], []
-        self._active_nodes.discard(normalized_node_id)
+        self._discard_active_replica(normalized_node_id)
         self._scheduler_state.disabled_candidates.add(normalized_node_id)
         self.failures[normalized_node_id] = str(error or "task pool node lost")
         self._mark_pool_submit_failure(normalized_node_id, failure_kind=REMOTE_INFRA_FAILED, error=error)
@@ -2145,10 +2222,14 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                 per_pull_limit = max(1, int(limit or 100))
                 if remaining_by_max > 0:
                     per_pull_limit = max(1, min(per_pull_limit, remaining_by_max))
+                polling_pool = self._pools.get(node_id)
                 try:
                     resp = self._pull_result_batch(node_id, limit=per_pull_limit, wait_ms=per_pull_wait_ms)
                 except Exception as exc:
-                    if is_transport_timeout(exc):
+                    if is_transport_timeout(exc) or self._pools.get(node_id) is not polling_pool:
+                        continue
+                    self._note_pool_disconnect(node_id, polling_pool, exc)
+                    if node_id in self._retry_probe_replica_snapshot() or self._is_terminal_replica(node_id):
                         continue
                     self._fail_pending_tasks_for_lost_node(node_id, error=exc)
                     any_result = True
@@ -2283,7 +2364,14 @@ class _TaskPoolSessionBase(TaskExecutionSession):
     def update_globals(self, values: Dict[str, object]) -> str:
         if self._closed:
             raise RuntimeError("task pool session is closed")
-        pools_snapshot = list(self._pools.items())
+        with self._globals_update_lock:
+            digests = self._update_globals_targets(values, list(self._pools.items()))
+            self.globals_digests = dict(digests)
+            self._last_managed_globals = {**(self._last_managed_globals or {}), **values}
+        unique = {digest for digest in digests.values() if str(digest).strip()}
+        return next(iter(unique), "") if len(unique) == 1 else next(iter(digests.values()))
+
+    def _update_globals_targets(self, values, pools_snapshot) -> Dict[str, str]:
         active_clients = [pool._client for _node_id, pool in pools_snapshot]  # noqa: SLF001
 
         def _update_batch(
@@ -2328,10 +2416,7 @@ class _TaskPoolSessionBase(TaskExecutionSession):
 
         if not digests:
             raise RuntimeError(f"update_globals failed on all nodes: {failed_nodes}")
-        self.globals_digests = dict(digests)
-        self._last_managed_globals = dict(values or {})
-        unique = {digest for digest in digests.values() if str(digest).strip()}
-        return next(iter(unique), "") if len(unique) == 1 else next(iter(digests.values()))
+        return digests
 
     def _iter_execution_items(
         self,
@@ -3107,6 +3192,7 @@ class _TaskPoolSessionBase(TaskExecutionSession):
             if not entries:
                 continue
             accepted_ids = set()
+            submitting_pool = self._pools.get(node_id)
             try:
                 for resp in self._submit_task_batches(
                     node_id, [item for _, _, item in entries],
@@ -3120,7 +3206,8 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                     raise RuntimeError(f"submission acknowledgement lost on {node_id}; acceptance unknown") from exc
                 disabled_submit_nodes.add(node_id)
                 self._mark_pool_submit_failure(node_id, failure_kind=SUBMIT_FAILED, error=exc)
-                scheduler_failures[node_id] = self._format_pool_submit_failure(node_id, exc)
+                self._note_pool_disconnect(node_id, submitting_pool, exc)
+                scheduler_failures[node_id] = repr(exc) if self._waiting_for_reconnect() else self._format_pool_submit_failure(node_id, exc)
             else:
                 if accepted_ids:
                     self._mark_pool_submit_success(node_id)
@@ -3199,10 +3286,18 @@ class _TaskPoolSessionBase(TaskExecutionSession):
             if not self._can_accept_result_from_node(node_id):
                 continue
             pull_limit = max(1, inflight_by_node.get(node_id, 0))
+            polling_pool = self._pools.get(node_id)
             try:
                 resp = self._pull_result_batch(node_id, limit=pull_limit, wait_ms=per_pull_wait_ms)
             except Exception as exc:
                 if is_transport_timeout(exc):
+                    continue
+                if self._pools.get(node_id) is not polling_pool:
+                    continue
+                self._note_pool_disconnect(node_id, polling_pool, exc)
+                if self._waiting_for_reconnect() and not self._available_pool_node_ids():
+                    # Keep accepted work and its ACK cursor during a short outage.
+                    # A replacement pool will trigger replay on the next refresh.
                     continue
                 received = True
                 disabled_submit_nodes.add(node_id)
@@ -3411,8 +3506,11 @@ class _TaskPoolSessionBase(TaskExecutionSession):
             ready_items: "deque[ExecutionItem]" = deque()
             task_index_by_id: Dict[str, int] = {}
             node_ids = self._available_pool_node_ids()
-            if not node_ids:
+            if not node_ids and not self._waiting_for_reconnect():
                 raise RuntimeError("task pool has no active node pools")
+            routes = dict(self._pools)
+            generations = dict(self._route_generations)
+            reconnecting = False
             adaptive_controller: Optional[_AdaptiveInflightController] = None
             pool_name_for_log = str(getattr(next(iter(self._pools.values()), None), "pool_name", "") or "")
             if adaptive_inflight:
@@ -3542,6 +3640,48 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                     reporter.done(completed=completed, succeeded=succeeded, failed=failed, submitted=submitted, last_error=last_error)
                     return
 
+                # Discover new instances between batches. Keep polling accepted
+                # work even when a node is temporarily excluded from submission.
+                current_routes = dict(self._pools)
+                current_generations = dict(self._route_generations)
+                available = self._available_pool_node_ids()
+                current_active = set(available)
+                offline = not available and self._waiting_for_reconnect()
+                if offline != reconnecting:
+                    reconnecting = offline
+                    reporter.emit(
+                        phase="reconnecting" if offline else "running",
+                        completed=completed, succeeded=succeeded, failed=failed,
+                        inflight=sum(inflight_by_node.values()), submitted=submitted, force=True,
+                    )
+                for key in available:
+                    inflight_by_node.setdefault(key, 0)
+                    if routes.get(key) is not current_routes.get(key) or generations.get(key) != current_generations.get(key):
+                        disabled_submit_nodes.discard(key)
+                        infra_failures_by_node.pop(key, None)
+                        scheduler_failures.pop(key, None)
+                if available:
+                    for key, count in list(inflight_by_node.items()):
+                        changed = key in routes and routes[key] is not current_routes.get(key)
+                        if not count or not (changed or self._is_terminal_replica(key)):
+                            continue
+                        # A new resource cannot return receipts for its predecessor.
+                        records, _ = self._take_pending_replay_records_for_node(key)
+                        inflight_by_node[key] = 0
+                        ready_items.extend(self._retry_replay_records(
+                            [replace(record, current_node_id="") for record in records],
+                            reason="task pool instance replaced", disabled_submit_nodes=disabled_submit_nodes,
+                            scheduler_failures=scheduler_failures, inflight_by_node=inflight_by_node,
+                            task_index_by_id=task_index_by_id, max_infra_retries=max_infra_retries,
+                            retry_backoff_ms=retry_backoff_ms, submit_timeout_sec=submit_timeout_sec,
+                        ))
+                    routes = current_routes
+                    generations = current_generations
+                node_ids = list(available)
+                node_ids.extend(key for key, count in inflight_by_node.items() if count and key not in current_active)
+                if ready_items:
+                    continue
+
                 if self._pending_result_count() <= 0:
                     max_pending = adaptive_controller.window if adaptive_controller is not None else max_pending
                     idle_quota = {node_id: max_pending for node_id in node_ids}
@@ -3577,6 +3717,11 @@ class _TaskPoolSessionBase(TaskExecutionSession):
                         if next_payload is None:
                             continue
                         payload_buffer.requeue_front([(next_payload[0], next_payload[1], None)])
+                    if self._waiting_for_reconnect() and not self._available_pool_node_ids():
+                        if time.monotonic() >= wait_deadline:
+                            raise TimeoutError("imap_unordered timed out waiting for task pool reconnection")
+                        time.sleep(min(0.1, max(0.0, wait_deadline - time.monotonic())))
+                        continue
                     if payload_buffer.has_retry or not payload_buffer.exhausted:
                         failure_suffix = f"; failures={scheduler_failures}" if scheduler_failures else ""
                         last_error = f"imap_unordered could not submit tasks to any active task pool node{failure_suffix}"
@@ -4555,7 +4700,7 @@ def _build_task_pool_from_infocenter(
             "tags": list(tags or ()),
             "node_ids": requested_node_ids,
             "node_instance_ids": requested_node_instance_ids,
-            "node_count": compensation_target_count,
+            "node_count": compensation_target_count or len(pools),
             "node_limit": node_limit,
             "timeout_sec": timeout_sec,
             "api_token": effective_api_token,

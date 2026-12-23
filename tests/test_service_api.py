@@ -616,7 +616,7 @@ def test_service_repeated_zero_alive_disconnect_blacklists_node_instance(monkeyp
         group._stop_keepalive()  # noqa: SLF001
 
 
-def test_service_repeated_owner_node_disconnect_blacklists_node_instance(monkeypatch) -> None:
+def test_service_repeated_network_disconnect_still_allows_recovery(monkeypatch) -> None:
     replica = SimpleNamespace(
         kind="service",
         service_id="svc-disconnect",
@@ -643,10 +643,12 @@ def test_service_repeated_owner_node_disconnect_blacklists_node_instance(monkeyp
         now[0] += 1800.0
         group._record_heartbeat_failure("node-1", replica, TimeoutError("cannot connect again"))  # noqa: SLF001
 
-        assert "node-1" in group._create_failure_node_blacklist  # noqa: SLF001
-        assert "repeat owner-node disconnect" in group._create_failure_node_blacklist["node-1"]  # noqa: SLF001
-        assert "node-1" not in group._active_replica_snapshot()  # noqa: SLF001
-        assert "node-1" in group._terminal_replica_ids  # noqa: SLF001
+        assert "node-1" not in group._create_failure_node_blacklist
+        assert "node-1" not in group._active_replica_snapshot()
+        assert "node-1" in group._retry_probe_replica_snapshot()
+        group._mark_replica_heartbeat_success("node-1", replica)
+        assert "node-1" in group._active_replica_snapshot()
+        assert "node-1" not in group._retry_probe_replica_snapshot()
     finally:
         group._stop_keepalive()  # noqa: SLF001
 
@@ -737,7 +739,7 @@ def test_service_compensation_initial_heartbeat_runs_outside_route_lock(monkeypa
     assert "node-inst-1" in group._active_replica_snapshot()  # noqa: SLF001
 
 
-def test_service_compensation_submits_async_globals_without_blocking(monkeypatch):
+def test_service_compensation_syncs_new_replica_before_activation(monkeypatch):
     from pycloud_parallel.proto.v1 import pycloud_v1_pb2 as pb2
 
     node = SimpleNamespace(
@@ -753,7 +755,7 @@ def test_service_compensation_submits_async_globals_without_blocking(monkeypatch
         queued=0,
         python_version="py3.11",
     )
-    async_updates = []
+    updates = []
 
     class _FakeInfoCenter:
         def __enter__(self):
@@ -788,12 +790,14 @@ def test_service_compensation_submits_async_globals_without_blocking(monkeypatch
 
     group = Service(owner_client_id="owner-1", service_name="svc-demo", sessions={}, nodes={})
     group._last_managed_globals = {"value": 1}  # noqa: SLF001
-    monkeypatch.setattr(group, "update_globals", lambda _values: (_ for _ in ()).throw(AssertionError("must be async")))
-    monkeypatch.setattr(
-        group,
-        "_submit_async_update_globals",
-        lambda values, *, reason="": async_updates.append((dict(values), reason)) or True,
-    )
+    def sync_new_replica(values, targets, clients):
+        assert not group._active_replica_snapshot()
+        assert [key for key, _ in targets] == ["node-inst-1"]
+        assert len(clients) == 1
+        updates.append(dict(values))
+        return {"node-inst-1": "updated"}, {}
+
+    monkeypatch.setattr(group, "_update_globals_targets", sync_new_replica)
     group._configure_dynamic_compensation(  # noqa: SLF001
         {
             "infocenter_target": "127.0.0.1:50051",
@@ -817,7 +821,8 @@ def test_service_compensation_submits_async_globals_without_blocking(monkeypatch
     )
 
     assert group.try_compensate_replicas() == 1
-    assert async_updates == [({"value": 1}, "compensation")]
+    assert updates == [{"value": 1}]
+    assert group.globals_digests == {"node-inst-1": "updated"}
     assert "node-inst-1" in group.sessions
 
 
@@ -6866,11 +6871,11 @@ class TestOwnerServiceFacade:
             group._after_keepalive_tick()  # noqa: SLF001
             assert len(submitted) == 1
 
-            time.monotonic = lambda: 255.9  # type: ignore[assignment]
+            time.monotonic = lambda: 200.9  # type: ignore[assignment]
             group._after_keepalive_tick()  # noqa: SLF001
             assert len(submitted) == 1
 
-            time.monotonic = lambda: 256.1  # type: ignore[assignment]
+            time.monotonic = lambda: 201.1  # type: ignore[assignment]
             group._after_keepalive_tick()  # noqa: SLF001
             assert len(submitted) == 2
 
@@ -7192,7 +7197,6 @@ class TestOwnerServiceFacade:
         )
 
         group._record_heartbeat_failure("node-1", replica, RuntimeError("temporary server unavailable"))  # noqa: SLF001
-        group._disconnect_last_failure_at["node-1"] = time.monotonic() - 3700.0  # noqa: SLF001
 
         assert "node-1" not in group._active_replica_ids  # noqa: SLF001
         assert group.failed is False

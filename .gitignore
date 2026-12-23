@@ -27,6 +27,7 @@ scripts/logs/
 scripts/pids/
 gateway_stage/
 .pycloud_monitor/
+.pycloud_jobs/
 calc_asset_ratio/
 test_calc_assset_ratio.py
 run_sync_calc_asset_ratio.py

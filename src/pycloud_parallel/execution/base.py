@@ -127,7 +127,6 @@ class ExecutionSessionBase:
         self._retry_probe_entered_at: Dict[str, float] = {}
         self._zero_alive_started_at: Dict[str, float] = {}
         self._zero_alive_last_failure_at: Dict[str, float] = {}
-        self._disconnect_last_failure_at: Dict[str, float] = {}
         if hasattr(self, "_active_nodes"):
             self._active_nodes = self._active_replica_ids
         if not hasattr(self, "failed"):
@@ -455,43 +454,6 @@ class ExecutionSessionBase:
             with contextlib.suppress(Exception):
                 hook(str(node_id or "").strip(), str(reason or "").strip())
 
-    def _mark_disconnect_node_blacklisted(self, node_id: str, reason: str) -> None:
-        hook = getattr(self, "_mark_replica_node_instance_blacklisted", None)
-        if callable(hook):
-            with contextlib.suppress(Exception):
-                hook(str(node_id or "").strip(), str(reason or "").strip())
-
-    def _record_replica_disconnect_failure(self, node_id: str, replica: ExecutionReplicaHandle, exc: Exception) -> bool:
-        normalized = str(node_id or "").strip()
-        if not normalized or not self._is_current_replica(normalized, replica):
-            return False
-        now = time.monotonic()
-        last_failure = float(getattr(self, "_disconnect_last_failure_at", {}).get(normalized, 0.0) or 0.0)
-        getattr(self, "_disconnect_last_failure_at", {})[normalized] = now
-        if last_failure <= 0.0 or now - last_failure > OWNER_ZERO_ALIVE_BLACKLIST_WINDOW_SEC:
-            return False
-        reason = (
-            "repeat owner-node disconnect within "
-            f"{OWNER_ZERO_ALIVE_BLACKLIST_WINDOW_SEC:.0f}s: {repr(exc)}"
-        )
-        self._mark_disconnect_node_blacklisted(normalized, reason)
-        self.failures[normalized] = reason
-        if hasattr(replica, "failed"):
-            replica.failed = True
-        if hasattr(replica, "last_error"):
-            replica.last_error = reason
-        self._discard_active_replica(normalized)
-        self._discard_retry_probe_replica(normalized)
-        self._mark_terminal_replica(normalized)
-        logger.warning(
-            "%s keepalive replica disconnected repeatedly context=%s reason=%s",
-            self.kind or "execution",
-            self._replica_log_context(normalized, replica),
-            reason,
-        )
-        self._wake_keepalive()
-        return True
-
     def _handle_zero_alive_heartbeat_success(self, node_id: str, replica: ExecutionReplicaHandle) -> bool:
         normalized = str(node_id or "").strip()
         if not normalized:
@@ -637,11 +599,11 @@ class ExecutionSessionBase:
         lock = getattr(self, "_active_replica_lock", None)
         if lock is None:
             getattr(self, "_retry_probe_replica_ids", set()).add(node_id)
-            getattr(self, "_retry_probe_entered_at", {})[node_id] = now
+            getattr(self, "_retry_probe_entered_at", {}).setdefault(node_id, now)
             return
         with lock:
             getattr(self, "_retry_probe_replica_ids", set()).add(node_id)
-            getattr(self, "_retry_probe_entered_at", {})[node_id] = now
+            getattr(self, "_retry_probe_entered_at", {}).setdefault(node_id, now)
 
     def _discard_retry_probe_replica(self, node_id: str) -> None:
         lock = getattr(self, "_active_replica_lock", None)
@@ -726,8 +688,11 @@ class ExecutionSessionBase:
         if current_node_instance_ids is not None:
             stale_retry_probe = retry_probe - current_snapshot
             effective_retry_probe = retry_probe & current_snapshot
+            # A controller restart can temporarily return an empty inventory.
+            # Keep probing known resources until replacement or lease expiry.
             for node_id in sorted(stale_retry_probe):
-                self._discard_retry_probe_replica(node_id)
+                if node_id not in self.replicas:
+                    self._discard_retry_probe_replica(node_id)
         if candidate_node_instance_ids is not None:
             candidate_retry_probe = effective_retry_probe & candidate_snapshot
             candidate_available = candidate_snapshot - effective_retry_probe
@@ -867,7 +832,7 @@ class ExecutionSessionBase:
                 active_count = len(self._compensation_active_replica_snapshot())
         if desired <= 0 or active_count >= desired:
             return False
-        interval_sec = 1.0 if active_count <= 0 else 60.0
+        interval_sec = 1.0 if active_count <= 0 else 5.0
         now = time.monotonic()
         if now - float(getattr(self, "_last_compensation_attempt_at", 0.0) or 0.0) < interval_sec:
             return False
@@ -923,8 +888,8 @@ class ExecutionSessionBase:
         error_kind = self._classify_heartbeat_error(node_id, replica, exc)
         if count >= self._heartbeat_failure_threshold(node_id, replica):
             if error_kind == HeartbeatErrorKind.TRANSIENT:
-                if self._record_replica_disconnect_failure(node_id, replica, exc):
-                    return
+                # Even repeated transport failures can come from a single
+                # outage. Keep probing the same resource until it is replaced.
                 self._mark_replica_heartbeat_probe_failure(node_id, replica, exc)
             else:
                 self._mark_replica_heartbeat_failure(node_id, replica, exc)
@@ -1050,6 +1015,11 @@ class ExecutionSessionBase:
                 if callable(hook):
                     with contextlib.suppress(Exception):
                         hook()
+                active_count = len(self._active_replica_snapshot())
+                desired = int((getattr(self, "_compensation_spec", None) or {}).get("node_count", 0) or 0)
+                if self._retry_probe_replica_snapshot() or active_count < desired:
+                    retry_interval = 1.0 if not active_count else 5.0
+                    next_tick = min(next_tick, time.monotonic() + retry_interval)
                 tick_elapsed_sec = time.monotonic() - tick_started_at
                 logger.info(
                     "%s keepalive tick metrics node_count=%d submitted=%d pending=%d "
@@ -1242,6 +1212,8 @@ class ExecutionSessionBase:
                         fut.set_result(self._timed_heartbeat_replica(nid, rep, seq=seq, pending_state=state))
                     except BaseException as exc:
                         fut.set_exception(exc)
+                        if nid in self._active_replica_snapshot() and nid not in self._retry_probe_replica_snapshot():
+                            self._wake_keepalive()
                 finally:
                     _HEARTBEAT_GLOBAL_SLOTS.release()
 

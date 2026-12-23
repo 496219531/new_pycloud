@@ -1398,6 +1398,13 @@ def _start_job_orchestrator(
                 )
     _log("INFO", f"Starting JobOrchestrator on {bind} (InfoCenter: {infocenter_addr}, service: {service_name})...")
     token_args = ["--api-token", str(api_token)] if str(api_token or "").strip() else []
+    # Stable across restarts, independent of the transient IPC service id.
+    job_env = dict(extra_env or {})
+    identity = json.dumps([service_name, node_id, infocenter_addr]).encode()
+    folder = hashlib.sha256(identity).hexdigest()[:16]
+    job_env.setdefault("PYCLOUD_JOB_STATE_DIR", os.getenv(
+        "PYCLOUD_JOB_STATE_DIR", str(root / ".pycloud_jobs" / folder)
+    ))
     pid = _spawn_server(
         root,
         _logs_dir(root) / "job-orchestrator.log",
@@ -1423,7 +1430,7 @@ def _start_job_orchestrator(
             "DEBUG" if debug else "INFO",
             *(["--force"] if force else []),
         ],
-        extra_env=extra_env,
+        extra_env=job_env,
         debug=debug,
     )
     if local_target:

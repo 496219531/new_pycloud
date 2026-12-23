@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='8' fill='%23365de7'/%3E%3Cpath d='M8 24a6 6 0 0 1-1-12 9 9 0 0 1 17-1 6.5 6.5 0 0 1 0 13M11 20l5-4 5 4M16 16v10' fill='none' stroke='white' stroke-width='2'/%3E%3C/svg%3E">
+<title>PyCloud · 集群控制台</title>
+<style>$style</style>
+</head>
+<body>
+<svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="cloud" viewBox="0 0 32 32"><path d="M8 24a6 6 0 0 1-1-12 9 9 0 0 1 17-1 6.5 6.5 0 0 1 0 13M11 20l5-4 5 4"/><path d="M16 16v10"/><circle cx="11" cy="20" r="1"/><circle cx="21" cy="20" r="1"/></symbol>
+  <symbol id="server" viewBox="0 0 24 24"><rect x="3" y="3" width="18" height="7" rx="2"/><rect x="3" y="14" width="18" height="7" rx="2"/><path d="M7 6.5h.5M7 17.5h.5M16 6.5h1M16 17.5h1"/></symbol>
+  <symbol id="cube" viewBox="0 0 24 24"><path d="m12 2 9 5v10l-9 5-9-5V7l9-5Zm-9 5 9 5 9-5m-9 5v10M7.5 4.5l9 5"/></symbol>
+  <symbol id="layers" viewBox="0 0 24 24"><path d="m12 2 10 5-10 5L2 7l10-5ZM2 12l10 5 10-5M2 17l10 5 10-5"/></symbol>
+  <symbol id="clipboard" viewBox="0 0 24 24"><rect x="5" y="4" width="14" height="17" rx="2"/><rect x="9" y="2" width="6" height="4" rx="1" fill="var(--panel)"/><path d="M9 11h6m-6 5h4"/></symbol>
+  <symbol id="reload" viewBox="0 0 24 24"><path d="M20 10a8 8 0 1 0-1 7M20 4v6h-6"/></symbol>
+  <symbol id="search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6.5"/><path d="m15 15 6 6"/></symbol>
+  <symbol id="moon" viewBox="0 0 24 24"><path d="M21 13a9 9 0 0 1-10-10A9 9 0 1 0 21 13Z"/></symbol>
+  <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1 1m12 12 1 1M5 19l1-1M18 6l1-1"/></symbol>
+  <symbol id="chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+  <symbol id="columns" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16m6-16v16"/></symbol>
+  <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+  <symbol id="code" viewBox="0 0 24 24"><path d="m7 7-5 5 5 5m10-10 5 5-5 5M14 4l-4 16"/></symbol>
+</svg>
+<header><div class="shell bar">
+  <span class="brand"><svg><use href="#cloud"/></svg>PyCloud</span>
+  <span class="product">集群控制台</span>
+  <span class="version" title="controlplane_version=$version">v$version</span>
+  <div class="spacer"></div>
+  <details id="api"><summary><svg><use href="#code"/></svg>数据接口</summary><nav>
+    <a href="/nodes?healthy_only=false&amp;limit=500">节点 JSON</a>
+    <a href="/services/routes?healthy_only=false&amp;limit=500">服务 JSON</a>
+    <a href="/ops/snapshot">面板快照</a>
+  </nav></details>
+  <button id="theme" class="square" title="切换明暗主题" aria-label="切换明暗主题"><svg><use href="#moon"/></svg></button>
+</div></header>
+<main class="shell">
+  <div class="heading">
+    <h1>集群概览</h1>
+    <div class="refresh">
+      <span id="sync" role="status"><i></i><span>正在连接</span></span>
+      <select id="interval" aria-label="自动刷新间隔"><option value="5">每 5 秒</option><option value="15">每 15 秒</option><option value="30">每 30 秒</option><option value="0">暂停刷新</option></select>
+      <button id="reload" class="primary"><svg><use href="#reload"/></svg>刷新</button>
+    </div>
+  </div>
+  <div id="warning" role="alert" hidden></div>
+  <div id="ops-overview">
+    <a class="stat" href="#nodes"><span class="tile"><svg><use href="#server"/></svg></span><span>在线节点</span><strong id="nodes-count">—</strong><small id="nodes-note"></small></a>
+    <a class="stat" href="#services"><span class="tile"><svg><use href="#cube"/></svg></span><span>运行中服务</span><strong id="services-count">—</strong><small id="services-note"></small></a>
+    <a class="stat" href="#pools"><span class="tile"><svg><use href="#layers"/></svg></span><span>任务池</span><strong id="pools-count">—</strong><small id="pools-note"></small></a>
+    <a class="stat" href="#jobs"><span class="tile"><svg><use href="#clipboard"/></svg></span><span>排队作业</span><strong id="jobs-count">—</strong><small id="jobs-note"></small></a>
+  </div>
+  <div class="panel">
+    <div class="tools">
+      <nav id="tabs" aria-label="资源类型">
+        <a href="#nodes">节点<span></span></a><a href="#services">服务<span></span></a><a href="#pools">任务池<span></span></a><a href="#jobs">作业队列<span></span></a>
+      </nav>
+      <div class="filters">
+        <label class="query"><svg><use href="#search"/></svg><input id="search-box" type="search" aria-label="搜索当前列表" placeholder="搜索节点、地址或标签" autocomplete="off"></label>
+        <select id="filter" aria-label="状态筛选"><option value="">全部状态</option></select>
+        <button id="ops-density-toggle" class="square" aria-pressed="false" title="显示全部列" aria-label="显示全部列"><svg><use href="#columns"/></svg></button>
+      </div>
+    </div>
+    <noscript>启用 JavaScript 可自动刷新面板、搜索及管理节点。</noscript>
+    <div data-page="nodes">$nodes</div>
+    <div data-page="services">$services</div>
+    <div data-page="pools">$pools</div>
+    <div data-page="jobs">$queues$waiting$recent$timing</div>
+    <div class="foot"><span id="count"></span><span id="hint"></span></div>
+  </div>
+</main>
+<dialog id="drawer" aria-labelledby="detail-title">
+  <div class="drawer-title"><h2 id="detail-title"></h2><button id="dismiss" class="square" aria-label="关闭详情"><svg><use href="#close"/></svg></button></div>
+  <div id="detail-content"></div>
+</dialog>
+<div role="status" id="notice" hidden></div>
+<script type="application/json" id="initial">$snapshot</script>
+<script>$script</script>
+</body>
+</html>

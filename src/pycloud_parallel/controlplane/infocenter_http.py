@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import errno
 import hashlib
+from functools import lru_cache
+from pathlib import Path
+from string import Template
 import os
 import html
 import json
@@ -16,7 +19,7 @@ from importlib import metadata as importlib_metadata
 from http.server import BaseHTTPRequestHandler
 from types import SimpleNamespace
 from typing import Dict, List, Optional, Tuple
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
@@ -543,38 +546,37 @@ def _ops_status_badge(text: object) -> str:
     return _ops_badge(text, tone)
 
 
-def _ops_metric_card(label: str, value: object, subtext: str = "") -> str:
-    detail = f"<div class='metric-sub'>{html.escape(str(subtext))}</div>" if str(subtext or "").strip() else ""
+@lru_cache(maxsize=1)
+def _ops_assets():
+    root = Path(__file__).with_name("ops")
     return (
-        "<div class='metric-card'>"
-        "<div class='metric-glow'></div>"
-        f"<div class='metric-label'>{html.escape(label)}</div>"
-        f"<div class='metric-value'>{html.escape(str(value))}</div>"
-        f"{detail}"
-        "</div>"
+        Template((root / "panel.html").read_text(encoding="utf-8")),
+        (root / "panel.css").read_text(encoding="utf-8"),
+        (root / "panel.js").read_text(encoding="utf-8"),
     )
 
 
-def _ops_table(title: str, note: str, headers: List[str], body_id: str, body: str) -> str:
-    note_html = f"<div class='section-note'>{html.escape(note)}</div>" if note else ""
-    header_html = "".join(f"<th>{html.escape(item)}</th>" for item in headers)
-    table_key = re.sub(r"[^a-z0-9]+", "-", body_id.lower()).strip("-")
-    if table_key.startswith("ops-"):
-        table_key = table_key[4:]
-    if table_key.endswith("-body"):
-        table_key = table_key[:-5]
+def _ops_table(key: str, title: str, headers: List[str], body: str) -> str:
+    columns = "".join(f"<th>{html.escape(item)}</th>" for item in headers)
     return (
-        "<section class='ops-section'>"
-        "<div class='section-head'>"
+        f"<section class='ops-section' data-table='{key}'>"
         f"<h2>{html.escape(title)}</h2>"
-        f"<a class='section-anchor' href='#{html.escape(body_id, quote=True)}'>focus</a>"
-        "</div>"
-        f"{note_html}"
-        f"<div class='table-wrap'><table class='ops-table ops-table--{html.escape(table_key, quote=True)}'><thead><tr>"
-        f"{header_html}"
-        f"</tr></thead><tbody id='{html.escape(body_id, quote=True)}'>"
-        f"{body}"
-        "</tbody></table></div></section>"
+        f"<div class='table-wrap'><table aria-label='{html.escape(title)}' class='ops-table ops-table--{key}'>"
+        f"<thead><tr>{columns}</tr></thead><tbody id='ops-{key}-body'>{body}</tbody></table></div>"
+        "<div class='empty' hidden></div></section>"
+    )
+
+
+def _ops_progress(checkpoint):
+    def ratio(value, total):
+        if total not in checkpoint:
+            return "—"
+        return html.escape(f"{checkpoint.get(value, 0)} / {checkpoint[total]}")
+
+    return (
+        f"<td>{ratio('completed_tasks', 'task_count')}</td>"
+        f"<td>{ratio('active_nodes', 'target_nodes')}</td>"
+        f"<td>{html.escape(str(checkpoint.get('reused_tasks', '—')))}</td>"
     )
 
 
@@ -1032,10 +1034,10 @@ def _pycloud_version() -> str:
 def _job_detail_link(http_base_url: str, job_id: object) -> str:
     base = str(http_base_url or "").strip().rstrip("/")
     normalized_job_id = str(job_id or "").strip()
-    if not base or not normalized_job_id:
+    if not normalized_job_id or not base.lower().startswith(("http://", "https://")):
         return html.escape(normalized_job_id or "-")
     return (
-        f"<a href='{html.escape(base)}/jobs/{html.escape(normalized_job_id)}?view=html' target='_blank'>"
+        f"<a href='{html.escape(base)}/jobs/{quote(normalized_job_id, safe='')}?view=html' target='_blank' rel='noopener'>"
         f"{html.escape(normalized_job_id)}</a>"
     )
 
@@ -1051,7 +1053,7 @@ def _job_queue_service_http_base(state: InfoCenterState, owner: str) -> str:
         if str(metadata.get("component", "") or "").strip() != "job-orchestrator":
             continue
         for svc in getattr(node, "services", {}).values():
-            if str(getattr(svc, "service_name", "") or "") == "job-orchestrator" and str(getattr(svc, "http_base_url", "") or "").strip():
+            if str(getattr(svc, "service_name", "") or "") == str(metadata.get("service_name") or "job-orchestrator") and str(getattr(svc, "http_base_url", "") or "").strip():
                 return str(getattr(svc, "http_base_url", "") or "").strip().rstrip("/")
     return ""
 
@@ -1085,7 +1087,7 @@ def _reorder_job_via_http(http_base_url: str, job_id: str, *, direction: str, au
     return payload
 
 
-def _render_ops_page(state: InfoCenterState, job_queue: Optional[JobQueueManager] = None, *, _snapshot_only: bool = False):
+def _render_ops_page(state: InfoCenterState, job_queue: Optional[JobQueueManager] = None, *, _snapshot_only: bool = False, _since: str = ""):
     nodes = _merge_nodes_for_display(state.list_nodes(healthy_only=False, tags=(), limit=10000))
     node_rows: List[str] = []
     service_rows: List[str] = []
@@ -1096,10 +1098,24 @@ def _render_ops_page(state: InfoCenterState, job_queue: Optional[JobQueueManager
     waiting_job_rows: List[tuple] = []
     current_job_timing: Dict[str, object] = {}
     queue_timing: Dict[str, object] = {}
-    job_summary: Dict[str, object] = {}
+    job_summary = dict(job_queue.summary() or {}) if job_queue is not None else {}
+    content_key = _ops_snapshot_content_key(nodes, job_summary=job_summary)
+    now = utc_now()
+    pulse = {
+        "ok": True, "content_key": content_key,
+        "heartbeat_ages": {
+            str(getattr(node, "action_node_instance_id", node.node_instance_id)):
+                max(0, int((now - node.last_seen_at).total_seconds()))
+            for node in nodes if getattr(node, "last_seen_at", None)
+        },
+    }
+    if _snapshot_only and _since == content_key:
+        return {**pulse, "unchanged": True}
+    total_waiting_jobs = int(job_summary.get("waiting") or 0)
+    total_running_jobs = int(job_summary.get("running") or 0)
+    reconnecting = int(job_summary.get("current_job_phase") == "reconnecting")
     if job_queue is not None:
-        summary = dict(job_queue.summary() or {})
-        job_summary = summary
+        summary = job_summary
         current_job_timing = dict(summary.get("current_job_timing") or {})
         queue_timing = dict(summary.get("timing") or {})
         job_queue_rows.append(
@@ -1118,6 +1134,7 @@ def _render_ops_page(state: InfoCenterState, job_queue: Optional[JobQueueManager
             f"<td>{int(summary.get('terminal', 0) or 0)}</td>"
             f"<td>{int(summary.get('job_count', 0) or 0)}</td>"
             "<td>-</td>"
+            f"{_ops_progress(summary.get('current_checkpoint') or {})}"
             "</tr>"
         )
         for item in summary.get("recent_jobs") or []:
@@ -1154,8 +1171,8 @@ def _render_ops_page(state: InfoCenterState, job_queue: Optional[JobQueueManager
                     f"<td>{html.escape(str(item.get('submitted_at', '') or '-'))}</td>"
                     f"<td>{html.escape(str(item.get('position', idx + 1) or (idx + 1)))}</td>"
                     "<td>"
-                    f"<form method='post' action='/ops/job-queues/embedded/jobs/{html.escape(job_id)}/move-up' style='display:inline'><button type='submit'>up</button></form> "
-                    f"<form method='post' action='/ops/job-queues/embedded/jobs/{html.escape(job_id)}/move-down' style='display:inline'><button type='submit'>down</button></form>"
+                    f"<form method='post' action='/ops/job-queues/embedded/jobs/{quote(job_id, safe='')}/move-up' style='display:inline'><button type='submit'>up</button></form> "
+                    f"<form method='post' action='/ops/job-queues/embedded/jobs/{quote(job_id, safe='')}/move-down' style='display:inline'><button type='submit'>down</button></form>"
                     "</td>"
                     "</tr>"
                 )
@@ -1174,7 +1191,8 @@ def _render_ops_page(state: InfoCenterState, job_queue: Optional[JobQueueManager
         legacy_node_tags = ", ".join(getattr(node, "legacy_node_tags", []) or []) or "-"
         profile_key = str(getattr(node, "profile_key", "") or "").strip()
         profile_notes = str(getattr(node, "profile_notes", "") or "")
-        action_node_id = html.escape(getattr(node, "action_node_instance_id", getattr(node, "node_instance_id", node.node_id)))
+        instance = getattr(node, "action_node_instance_id", getattr(node, "node_instance_id", node.node_id))
+        action_node_id = quote(instance, safe="")
         task_capacity = max(1, int(getattr(node, "capacity", 0) or 0))
         task_running = max(0, int(getattr(getattr(node, "metrics", None), "running", 0) or 0))
         task_queued = max(0, int(getattr(getattr(node, "metrics", None), "queued", 0) or 0))
@@ -1198,7 +1216,8 @@ def _render_ops_page(state: InfoCenterState, job_queue: Optional[JobQueueManager
         if not deploy_reason:
             deploy_reason = "accepting service deploy" if bool(getattr(node, "accept_service_deploy", True)) else "service deploy disabled"
         node_rows.append(
-            "<tr>"
+            f"<tr data-instance='{html.escape(instance, quote=True)}' "
+            f"data-queue='{task_queued} / {int(node.queue_capacity)}' data-credit='{task_credit}'>"
             f"<td>{html.escape(node.node_id)}</td>"
             f"<td>{html.escape(getattr(node, 'node_instance_id', '-') or '-')}</td>"
             f"<td>{html.escape(node.control_addr)}</td>"
@@ -1230,7 +1249,7 @@ def _render_ops_page(state: InfoCenterState, job_queue: Optional[JobQueueManager
             f"<td>{node.task_pool_worker_available()}</td>"
             f"<td>{html.escape(node.reason or '')}</td>"
             f"<td>{html.escape(profile_notes or '-')}</td>"
-            "<td>"
+            "<td class='heartbeat'>—</td><td>"
             f"<form method='post' action='/ops/nodes/{action_node_id}/cordon' style='display:inline'><button type='submit'>cordon</button></form> "
             f"<form method='post' action='/ops/nodes/{action_node_id}/uncordon' style='display:inline'><button type='submit'>uncordon</button></form> "
             f"<form method='post' action='/ops/nodes/{action_node_id}/drain' style='display:inline'><button type='submit'>drain</button></form> "
@@ -1311,10 +1330,17 @@ def _render_ops_page(state: InfoCenterState, job_queue: Optional[JobQueueManager
             ))
         component = str(metadata.get("component", "") or "").strip()
         if component == "job-orchestrator":
-            job_service = next((item["primary"] for item in merged_services if str(item["service_name"]) == "job-orchestrator"), None)
+            service_name = str(metadata.get("service_name") or "job-orchestrator")
+            job_service = next((item["primary"] for item in merged_services if str(item["service_name"]) == service_name), None)
             job_waiting = str(metadata.get("job_waiting", "0") or "0")
             job_running = str(metadata.get("job_running", "0") or "0")
             job_terminal = str(metadata.get("job_terminal", "0") or "0")
+            phase = str(metadata.get("current_job_phase") or "-")
+            if node_healthy:
+                total_waiting_jobs += int(job_waiting)
+                total_running_jobs += int(job_running)
+                reconnecting += int(phase == "reconnecting")
+            checkpoint = {key[4:]: value for key, value in metadata.items() if key.startswith("job_")}
             job_queue_rows.append(
                 "<tr>"
                 f"<td>{html.escape(node.node_id)}</td>"
@@ -1323,7 +1349,7 @@ def _render_ops_page(state: InfoCenterState, job_queue: Optional[JobQueueManager
                 f"<td>{html.escape(str(metadata.get('pycloud_version', '-') or '-'))}</td>"
                 f"<td>{html.escape(str(metadata.get('current_job_id', '') or '-'))}</td>"
                 f"<td>{_ops_status_badge(str(metadata.get('current_job_status', '') or '-'))}</td>"
-                "<td>-</td>"
+                f"<td>{html.escape(phase)}</td>"
                 "<td>-</td>"
                 "<td>-</td>"
                 f"<td>{html.escape(job_waiting)}</td>"
@@ -1331,6 +1357,7 @@ def _render_ops_page(state: InfoCenterState, job_queue: Optional[JobQueueManager
                 f"<td>{html.escape(job_terminal)}</td>"
                 f"<td>{html.escape(str(sum(int(value or 0) for value in (job_waiting, job_running, job_terminal))))}</td>"
                 f"<td>{html.escape((job_service.http_base_url if job_service is not None else '') or '-')}</td>"
+                f"{_ops_progress(checkpoint)}"
                 "</tr>"
             )
             for item in _parse_job_recent_entries(metadata):
@@ -1365,8 +1392,8 @@ def _render_ops_page(state: InfoCenterState, job_queue: Optional[JobQueueManager
                         f"<td>{html.escape(str(item.get('submitted_at', '') or '-'))}</td>"
                         f"<td>{html.escape(str(item.get('position', idx + 1) or (idx + 1)))}</td>"
                         "<td>"
-                        f"<form method='post' action='/ops/job-queues/{html.escape(getattr(node, 'node_instance_id', '-') or '-')}/jobs/{html.escape(job_id)}/move-up' style='display:inline'><button type='submit'>up</button></form> "
-                        f"<form method='post' action='/ops/job-queues/{html.escape(getattr(node, 'node_instance_id', '-') or '-')}/jobs/{html.escape(job_id)}/move-down' style='display:inline'><button type='submit'>down</button></form>"
+                        f"<form method='post' action='/ops/job-queues/{action_node_id}/jobs/{quote(job_id, safe='')}/move-up' style='display:inline'><button type='submit'>up</button></form> "
+                        f"<form method='post' action='/ops/job-queues/{action_node_id}/jobs/{quote(job_id, safe='')}/move-down' style='display:inline'><button type='submit'>down</button></form>"
                         "</td>"
                         "</tr>"
                     )
@@ -1483,12 +1510,12 @@ def _render_ops_page(state: InfoCenterState, job_queue: Optional[JobQueueManager
             f"<td>{html.escape(str(item['http_base_url']) or '-')}</td>"
             "</tr>"
         )
-    node_body = "\n".join(node_rows) or "<tr><td colspan='31'>no nodes</td></tr>"
+    node_body = "\n".join(node_rows) or "<tr><td colspan='33'>no nodes</td></tr>"
     service_body = "\n".join(service_rows) or "<tr><td colspan='24'>no services</td></tr>"
     pool_entries.sort(key=lambda item: item[0], reverse=True)
     pool_rows = [row for _created_at, row in pool_entries]
     pool_body = "\n".join(pool_rows) or "<tr><td colspan='29'>no task pools</td></tr>"
-    job_queue_body = "\n".join(job_queue_rows) or "<tr><td colspan='11'>no job queues</td></tr>"
+    job_queue_body = "\n".join(job_queue_rows) or "<tr><td colspan='17'>no job queues</td></tr>"
     recent_job_rows.sort(key=lambda item: item[0], reverse=True)
     recent_job_body = "\n".join(row for _sort_key, row in recent_job_rows) or "<tr><td colspan='8'>no recent jobs</td></tr>"
     waiting_job_rows.sort(key=lambda item: item[0])
@@ -1508,53 +1535,33 @@ def _render_ops_page(state: InfoCenterState, job_queue: Optional[JobQueueManager
     total_pools = len(pool_entries)
     pool_inflight = sum(
         int(getattr(pool, "inflight", 0) or 0)
-        for node in nodes
+        for node in nodes if node.healthy
         for pool in getattr(node, "task_pools", {}).values()
     )
-    total_waiting_jobs = len(waiting_job_rows)
-    total_recent_jobs = len(recent_job_rows)
-    overview = (
-        "<div class='metrics-grid' id='ops-overview'>"
-        f"{_ops_metric_card('Nodes', f'{healthy_nodes}/{total_nodes}', 'healthy / total')}"
-        f"{_ops_metric_card('Services', f'{running_services}/{total_services}', 'routable / known')}"
-        f"{_ops_metric_card('Task Pools', total_pools, f'in-flight {pool_inflight}')}"
-        f"{_ops_metric_card('Jobs', total_waiting_jobs, f'waiting, {total_recent_jobs} recent')}"
-        "</div>"
-    )
-    content_key = _ops_snapshot_content_key(nodes, job_summary=job_summary)
+    metrics = {
+        "nodes": f"{healthy_nodes}/{total_nodes}", "services": f"{running_services}/{total_services}",
+        "task_pools": str(total_pools), "pool_inflight": str(pool_inflight),
+        "jobs": str(total_waiting_jobs), "running_jobs": total_running_jobs,
+        "recent_jobs": str(len(recent_job_rows)), "reconnecting": reconnecting,
+        "schedulable": sum(1 for node in nodes if node.healthy and node.schedulable and not node.drain),
+    }
+    version = _pycloud_version()
+    payload = {**pulse, "metrics": metrics, "controlplane_version": version, "auto_refresh_sec": 5}
     if _snapshot_only:
-        return {
-            "ok": True,
-            "content_key": content_key,
-            "fragments": {
-                "ops-nodes-body": node_body,
-                "ops-job-queue-body": job_queue_body,
-                "ops-job-timing-body": job_timing_body,
-                "ops-recent-jobs-body": recent_job_body,
-                "ops-waiting-jobs-body": waiting_job_body,
-                "ops-services-body": service_body,
-                "ops-pools-body": pool_body,
-            },
-            "metrics": {
-                "nodes": f"{healthy_nodes}/{total_nodes}",
-                "services": f"{running_services}/{total_services}",
-                "task_pools": str(total_pools),
-                "pool_inflight": str(pool_inflight),
-                "jobs": str(total_waiting_jobs),
-                "recent_jobs": str(total_recent_jobs),
-            },
-            "controlplane_version": _pycloud_version(),
-            "auto_refresh_sec": 5,
-        }
+        return {**payload, "fragments": {
+            "ops-nodes-body": node_body, "ops-job-queue-body": job_queue_body,
+            "ops-job-timing-body": job_timing_body, "ops-recent-jobs-body": recent_job_body,
+            "ops-waiting-jobs-body": waiting_job_body, "ops-services-body": service_body, "ops-pools-body": pool_body,
+        }}
     node_headers = [
         "node_id", "instance_id", "control_addr", "healthy", "schedulable", "node quota", "proc quota", "accept deploy", "deploy reason", "drain", "enabled", "pycloud",
         "python", "active runtimes", "effective tags", "managed tags", "capability tags", "legacy node tags", "task cap",
         "task used", "task free", "queued", "running", "svc cap",
-        "svc used", "svc avail", "pool cap", "pool used", "pool avail", "reason", "notes", "actions",
+        "svc used", "svc avail", "pool cap", "pool used", "pool avail", "reason", "notes", "heartbeat", "actions",
     ]
     job_queue_headers = [
         "owner", "instance_id", "healthy", "pycloud", "current_job_id", "current_status", "current_phase", "pool_action",
-        "current_total_ms", "waiting", "running", "terminal", "job_count", "http_base_url",
+        "current_total_ms", "waiting", "running", "terminal", "job_count", "http_base_url", "completed_tasks", "active_nodes", "reused_tasks",
     ]
     recent_job_headers = ["owner", "instance_id", "job_id", "status", "submitted_at", "finished_at", "final_result", "error"]
     waiting_job_headers = ["owner", "instance_id", "job_id", "priority", "submitted_at", "position", "actions"]
@@ -1569,101 +1576,28 @@ def _render_ops_page(state: InfoCenterState, job_queue: Optional[JobQueueManager
         "last_executor_create_ms", "avg_warmup_ms", "executor_rebuild_count", "code_version", "deployed_at",
         "last_heartbeat_at", "lease_expire_at", "readiness_reason", "dependency_modules", "failure_reason",
     ]
-    return (
-        "<!doctype html><html><head><meta charset='utf-8'>"
-        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
-        "<title>InfoCenter Ops</title>"
-        "<style>"
-        ":root{color-scheme:dark;--bg:#07111f;--bg2:#0b1530;--panel:#101b31;--panel2:#0d1729;--line:#263957;--line-soft:#1e2d47;--text:#e5edf7;--muted:#93a4bd;--head:#16243c;--good:#4ade80;--good-bg:#052e1a;--warn:#fbbf24;--warn-bg:#3b2a05;--bad:#fb7185;--bad-bg:#3b1018;--neutral:#cbd5e1;--neutral-bg:#263244;--accent:#60a5fa;--accent2:#22d3ee;--shadow:0 18px 50px rgba(0,0,0,.32);}"
-        "*{box-sizing:border-box;}html{scroll-behavior:smooth;}body{font-family:Inter,-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;margin:0;min-height:100vh;background:radial-gradient(circle at 12% -10%,rgba(34,211,238,.22),transparent 30%),radial-gradient(circle at 88% 0,rgba(96,165,250,.18),transparent 28%),linear-gradient(180deg,var(--bg),#050a13 80%);color:var(--text);}"
-        "body:before{content:'';position:fixed;inset:0;pointer-events:none;background-image:linear-gradient(rgba(255,255,255,.025) 1px,transparent 1px),linear-gradient(90deg,rgba(255,255,255,.02) 1px,transparent 1px);background-size:28px 28px;mask-image:linear-gradient(#000,transparent 75%);}"
-        ".ops-shell{max-width:1760px;margin:0 auto;padding:30px 26px 44px;position:relative;} .topbar{display:flex;align-items:flex-start;justify-content:space-between;gap:18px;margin-bottom:18px;padding:20px;border:1px solid rgba(96,165,250,.24);border-radius:22px;background:linear-gradient(135deg,rgba(16,27,49,.92),rgba(13,23,41,.72));box-shadow:var(--shadow);backdrop-filter:blur(10px);}"
-        ".eyebrow{color:var(--accent2);font-size:12px;font-weight:800;text-transform:uppercase;letter-spacing:.14em;margin-bottom:8px;}h1{font-size:32px;line-height:1.08;margin:0 0 8px;font-weight:820;letter-spacing:-.03em;}h2{font-size:18px;margin:0;font-weight:760;letter-spacing:-.01em;}"
-        ".muted{color:var(--muted);} .section-note{color:var(--muted);font-size:12px;line-height:1.55;margin:8px 0 12px;}.hero-sub{max-width:860px;color:#b6c4d8;font-size:13px;line-height:1.55;}"
-        ".top-actions{display:flex;align-items:flex-end;gap:10px;flex-wrap:wrap;justify-content:flex-end;}.nav-pill,.refresh-pill{white-space:nowrap;border:1px solid rgba(148,163,184,.22);background:rgba(15,23,42,.72);border-radius:999px;padding:8px 11px;font-size:12px;color:#cbd5e1;text-decoration:none;box-shadow:0 1px 0 rgba(255,255,255,.05) inset;}.nav-pill:hover{border-color:rgba(96,165,250,.65);color:#fff;background:rgba(37,99,235,.22);}"
-        ".metrics-grid{display:grid;grid-template-columns:repeat(4,minmax(170px,1fr));gap:14px;margin:18px 0 22px;}.metric-card{position:relative;overflow:hidden;background:linear-gradient(180deg,rgba(16,27,49,.96),rgba(10,18,32,.96));border:1px solid rgba(148,163,184,.18);border-radius:18px;padding:16px 18px;box-shadow:0 14px 34px rgba(0,0,0,.24);}.metric-glow{position:absolute;right:-34px;top:-34px;width:120px;height:120px;background:radial-gradient(circle,rgba(96,165,250,.24),transparent 70%);}.metric-label{position:relative;font-size:11px;color:var(--muted);font-weight:800;text-transform:uppercase;letter-spacing:.09em;}.metric-value{position:relative;font-size:31px;line-height:1.05;margin-top:9px;font-weight:840;letter-spacing:-.03em;}.metric-sub{position:relative;font-size:12px;color:var(--muted);margin-top:7px;}"
-        ".ops-section{margin:20px 0 24px;}.section-head{display:flex;align-items:center;justify-content:space-between;gap:10px;margin:0 0 8px;}.section-anchor{color:var(--muted);font-size:12px;text-decoration:none;border:1px solid var(--line);border-radius:999px;padding:4px 9px;background:rgba(15,23,42,.72);}.section-anchor:hover{color:#fff;border-color:var(--accent);}"
-        ".table-wrap{overflow:auto;max-height:70vh;background:rgba(16,27,49,.9);border:1px solid rgba(148,163,184,.2);border-radius:16px;box-shadow:0 16px 42px rgba(0,0,0,.26);}table{border-collapse:separate;border-spacing:0;width:100%;min-width:1120px;}th,td{border-right:1px solid var(--line-soft);border-bottom:1px solid var(--line-soft);padding:9px 11px;font-size:12px;line-height:1.42;vertical-align:top;word-break:break-word;overflow-wrap:anywhere;white-space:normal;}th{position:sticky;top:0;z-index:2;background:linear-gradient(180deg,#1a2a46,#142138);text-align:left;color:#c9d7eb;font-weight:780;text-transform:uppercase;letter-spacing:.035em;font-size:11px;}tr:last-child td{border-bottom:0;}td:last-child,th:last-child{border-right:0;}tbody tr:nth-child(even){background:rgba(255,255,255,.018);}tbody tr:hover{background:rgba(96,165,250,.09);}"
-        ".quota-cell{white-space:nowrap;line-height:1.45;}"
-        "body:not(.show-details) .ops-table--nodes :is(th,td):nth-child(2),body:not(.show-details) .ops-table--nodes :is(th,td):nth-child(3),body:not(.show-details) .ops-table--nodes :is(th,td):nth-child(8),body:not(.show-details) .ops-table--nodes :is(th,td):nth-child(11),body:not(.show-details) .ops-table--nodes :is(th,td):nth-child(n+13):nth-child(-n+29),body:not(.show-details) .ops-table--nodes :is(th,td):nth-child(31){display:none;}"
-        "body:not(.show-details) .ops-table--job-queue :is(th,td):nth-child(2),body:not(.show-details) .ops-table--job-queue :is(th,td):nth-child(4),body:not(.show-details) .ops-table--job-queue :is(th,td):nth-child(14){display:none;}"
-        "body:not(.show-details) .ops-table--job-timing :is(th,td):nth-child(4),body:not(.show-details) .ops-table--job-timing :is(th,td):nth-child(5),body:not(.show-details) .ops-table--job-timing :is(th,td):nth-child(7),body:not(.show-details) .ops-table--job-timing :is(th,td):nth-child(8),body:not(.show-details) .ops-table--job-timing :is(th,td):nth-child(n+11):nth-child(-n+15){display:none;}"
-        "body:not(.show-details) .ops-table--recent-jobs :is(th,td):nth-child(2),body:not(.show-details) .ops-table--recent-jobs :is(th,td):nth-child(7),body:not(.show-details) .ops-table--recent-jobs :is(th,td):nth-child(8){display:none;}"
-        "body:not(.show-details) .ops-table--waiting-jobs :is(th,td):nth-child(2){display:none;}"
-        "body:not(.show-details) .ops-table--services :is(th,td):nth-child(2),body:not(.show-details) .ops-table--services :is(th,td):nth-child(4),body:not(.show-details) .ops-table--services :is(th,td):nth-child(n+16):nth-child(-n+18),body:not(.show-details) .ops-table--services :is(th,td):nth-child(20),body:not(.show-details) .ops-table--services :is(th,td):nth-child(24){display:none;}"
-        "body:not(.show-details) .ops-table--pools :is(th,td):nth-child(2),body:not(.show-details) .ops-table--pools :is(th,td):nth-child(4),body:not(.show-details) .ops-table--pools :is(th,td):nth-child(5),body:not(.show-details) .ops-table--pools :is(th,td):nth-child(n+17):nth-child(-n+23),body:not(.show-details) .ops-table--pools :is(th,td):nth-child(n+25):nth-child(-n+27){display:none;}"
-        "body:not(.show-details) .ops-table{min-width:900px;}body.show-details .ops-table{min-width:1120px;}.density-toggle{border-color:rgba(34,211,238,.35);color:#cffafe;background:rgba(8,47,73,.5);}.density-toggle:hover{border-color:rgba(34,211,238,.72);background:rgba(14,116,144,.36);}.density-hint{color:#8fb2d9;font-size:12px;width:100%;text-align:right;}"
-        ".badge{display:inline-flex;align-items:center;min-height:21px;border-radius:999px;padding:3px 9px;font-size:11px;font-weight:800;line-height:1.2;border:1px solid transparent;white-space:nowrap;box-shadow:0 1px 0 rgba(255,255,255,.06) inset;}.badge-good{background:var(--good-bg);color:var(--good);border-color:rgba(74,222,128,.2);}.badge-warn{background:var(--warn-bg);color:var(--warn);border-color:rgba(251,191,36,.22);}.badge-bad{background:var(--bad-bg);color:var(--bad);border-color:rgba(251,113,133,.22);}.badge-neutral{background:var(--neutral-bg);color:var(--neutral);border-color:rgba(203,213,225,.14);}"
-        ".stale-row{background:rgba(127,29,29,.24)!important;color:#fecaca;}form{margin:0;}td form{display:inline-flex;align-items:center;gap:4px;flex-wrap:wrap;}button{appearance:none;border:1px solid rgba(148,163,184,.28);border-radius:9px;background:rgba(15,23,42,.9);color:#dbeafe;padding:5px 9px;margin:2px;font:inherit;font-size:12px;cursor:pointer;transition:.12s ease;}button:hover{transform:translateY(-1px);border-color:rgba(96,165,250,.72);color:#fff;background:rgba(37,99,235,.3);}input,select{border:1px solid rgba(148,163,184,.28);border-radius:9px;padding:5px 7px;font:inherit;font-size:12px;background:#08111f;color:var(--text);max-width:190px;}input::placeholder{color:#64748b;}"
-        "a{color:#93c5fd;}code{color:#67e8f9;}::-webkit-scrollbar{height:12px;width:12px;}::-webkit-scrollbar-track{background:#07111f;}::-webkit-scrollbar-thumb{background:#263957;border-radius:999px;border:3px solid #07111f;}::-webkit-scrollbar-thumb:hover{background:#3b5278;}"
-        "@media(max-width:1050px){.topbar{display:block}.top-actions{justify-content:flex-start;margin-top:14px}.metrics-grid{grid-template-columns:repeat(2,minmax(0,1fr));}.metric-value{font-size:25px;}}"
-        "@media(max-width:620px){.ops-shell{padding:16px}.topbar{padding:16px;border-radius:16px}.metrics-grid{grid-template-columns:1fr;}h1{font-size:27px;}th,td{font-size:11px;padding:7px 8px;}}"
-        "</style>"
-        "</head><body>"
-        "<div class='ops-shell'>"
-        "<div class='topbar'><div>"
-        "<div class='eyebrow'>PyCloud Parallel Control Plane</div>"
-        "<h1>InfoCenter Ops</h1>"
-        "<div class='hero-sub'>Live view of nodes, services, job queues and task pools. "
-        "Tables auto-refresh every 5 seconds while preserving the page chrome.</div>"
-        f"<div class='section-note'>controlplane_version={html.escape(_pycloud_version())}</div>"
-        "</div><div class='top-actions'>"
-        "<a class='nav-pill' href='/nodes?healthy_only=false&limit=500'>nodes json</a>"
-        "<a class='nav-pill' href='/services/routes?healthy_only=false&limit=500'>services json</a>"
-        "<a class='nav-pill' href='/ops/snapshot'>snapshot</a>"
-        "<button type='button' class='density-toggle' id='ops-density-toggle'>show details</button>"
-        "<div class='refresh-pill' id='ops-refresh-status'>auto_refresh_sec=5 mode=partial</div>"
-        "<div class='density-hint' id='ops-density-hint'>compact node view shows node/process quota and hides raw capacity columns</div>"
-        "</div></div>"
-        f"{overview}"
-        "<div class='section-note'>Node table focuses on health, task queue capacity, and service/task-pool process quota. "
-        "Service details and task-pool task pressure live in the tables below, so node rows stay compact. "
-        "Rows for stale nodes are highlighted and rendered as LOST.</div>"
-        f"{_ops_table('Nodes', '', node_headers, 'ops-nodes-body', node_body)}"
-        f"{_ops_table('Job Queue', 'Shows embedded controlplane job queue state and any standalone `job-orchestrator` processes registered via InfoCenter metadata.', job_queue_headers, 'ops-job-queue-body', job_queue_body)}"
-        "<section class='ops-section'><div class='section-note'>Job-orch timing is reduced timing for queue wait, pool prepare, globals fanout, task running, finalize, writeback and total. Windows-focused fields highlight executor create/rebuild, warmup, and first-result wait.</div>"
-        "<div class='table-wrap'><table class='ops-table ops-table--job-timing'><thead><tr>"
-        "<th>scope</th><th>job_count</th><th>avg_queue_wait_ms</th><th>avg_pool_prepare_ms</th><th>avg_fanout_globals_ms</th><th>avg_running_tasks_ms</th><th>avg_finalize_ms</th><th>avg_terminal_writeback_ms</th><th>avg_total_ms</th><th>max_total_ms</th><th>executor_create_count</th><th>executor_rebuild_count</th><th>pool_reuse_count</th><th>pool_create_count</th><th>pool_rebuild_count</th><th>avg_first_result_wait_ms</th><th>avg_warmup_ms</th></tr></thead><tbody id='ops-job-timing-body'>"
-        f"{job_timing_body}"
-        "</tbody></table></div></section>"
-        f"{_ops_table('Recent Jobs', '', recent_job_headers, 'ops-recent-jobs-body', recent_job_body)}"
-        f"{_ops_table('Waiting Jobs', 'Only waiting jobs can be reordered. Running jobs keep their current slot.', waiting_job_headers, 'ops-waiting-jobs-body', waiting_job_body)}"
-        f"{_ops_table('Service Instances', '', service_headers, 'ops-services-body', service_body)}"
-        f"{_ops_table('Task Pools', '', pool_headers, 'ops-pools-body', pool_body)}"
-        "<script>"
-        "(function(){"
-        "const densityKey='pycloud.ops.showDetails';"
-        "const densityBtn=document.getElementById('ops-density-toggle');"
-        "const densityHint=document.getElementById('ops-density-hint');"
-        "function getDensity(){try{return localStorage.getItem(densityKey)==='1';}catch(_err){return false;}}"
-        "function setDensity(show){try{localStorage.setItem(densityKey,show?'1':'0');}catch(_err){}}"
-        "function applyDensity(show){document.body.classList.toggle('show-details',!!show);if(densityBtn){densityBtn.textContent=show?'hide details':'show details';}if(densityHint){densityHint.textContent=show?'detail view shows diagnostic IDs, URLs and quota breakdown columns':'compact node view shows quota/usage and hides service/task details';}}"
-        "applyDensity(getDensity());"
-        "if(densityBtn){densityBtn.addEventListener('click',function(){const show=!document.body.classList.contains('show-details');setDensity(show);applyDensity(show);});}"
-        "const ids=['ops-nodes-body','ops-job-queue-body','ops-job-timing-body','ops-recent-jobs-body','ops-waiting-jobs-body','ops-services-body','ops-pools-body'];"
-        f"let lastOpsContentKey={json.dumps(content_key)};"
-        "function card(label,value,sub){return '<div class=\"metric-card\"><div class=\"metric-glow\"></div><div class=\"metric-label\">'+label+'</div><div class=\"metric-value\">'+value+'</div><div class=\"metric-sub\">'+sub+'</div></div>';}"
-        "function updateOverview(data){const el=document.getElementById('ops-overview');if(!el||!data.metrics){return;}const m=data.metrics;el.innerHTML=card('Nodes',m.nodes||'-','healthy / total')+card('Services',m.services||'-','routable / known')+card('Task Pools',m.task_pools||'-','in-flight '+(m.pool_inflight||0))+card('Jobs',m.jobs||'-','waiting, '+(m.recent_jobs||0)+' recent');}"
-        "async function refreshOps(){"
-        "const status=document.getElementById('ops-refresh-status');"
-        "try{const resp=await fetch('/ops/snapshot',{cache:'no-store',headers:{'Accept':'application/json'}});"
-        "if(!resp.ok){throw new Error('http '+resp.status);}"
-        "const data=await resp.json();if(!data.ok){throw new Error(data.error||'snapshot failed');}"
-        "if(data.content_key&&lastOpsContentKey===data.content_key){if(status){status.textContent='auto_refresh_sec=5 mode=partial heartbeat_ignored='+new Date().toLocaleTimeString();}return;}"
-        "if(data.content_key){lastOpsContentKey=data.content_key;}"
-        "updateOverview(data);const fragments=data.fragments||{};"
-        "ids.forEach(function(id){const el=document.getElementById(id);if(el&&Object.prototype.hasOwnProperty.call(fragments,id)){el.innerHTML=fragments[id];}});"
-        "if(status){status.textContent='auto_refresh_sec=5 mode=partial last_update='+new Date().toLocaleTimeString();}"
-        "}catch(err){if(status){status.textContent='auto_refresh_sec=5 mode=partial refresh_error='+(err&&err.message?err.message:err);}}"
-        "}"
-        "window.setInterval(refreshOps,5000);"
-        "})();"
-        "</script></div></body></html>"
+    timing_headers = [
+        "scope", "job_count", "avg_queue_wait_ms", "avg_pool_prepare_ms", "avg_fanout_globals_ms",
+        "avg_running_tasks_ms", "avg_finalize_ms", "avg_terminal_writeback_ms", "avg_total_ms", "max_total_ms",
+        "executor_create_count", "executor_rebuild_count", "pool_reuse_count", "pool_create_count",
+        "pool_rebuild_count", "avg_first_result_wait_ms", "avg_warmup_ms",
+    ]
+    template, style, script = _ops_assets()
+    return template.substitute(
+        style=style, script=script, version=html.escape(version),
+        snapshot=json.dumps(payload, ensure_ascii=True).replace("<", r"\u003c"),
+        nodes=_ops_table("nodes", "Nodes", node_headers, node_body),
+        queues=_ops_table("job-queue", "Job Queue", job_queue_headers, job_queue_body),
+        timing=_ops_table("job-timing", "Job Timing", timing_headers, job_timing_body) if job_queue is not None else "",
+        recent=_ops_table("recent-jobs", "Recent Jobs", recent_job_headers, recent_job_body),
+        waiting=_ops_table("waiting-jobs", "Waiting Jobs", waiting_job_headers, waiting_job_body),
+        services=_ops_table("services", "Service Instances", service_headers, service_body),
+        pools=_ops_table("pools", "Task Pools", pool_headers, pool_body),
     )
 
 
-def _render_ops_snapshot(state: InfoCenterState, job_queue: Optional[JobQueueManager] = None) -> Dict[str, object]:
-    return _render_ops_page(state, job_queue, _snapshot_only=True)
+def _render_ops_snapshot(state: InfoCenterState, job_queue: Optional[JobQueueManager] = None, *, since: str = "") -> Dict[str, object]:
+    return _render_ops_page(state, job_queue, _snapshot_only=True, _since=since)
 
 
 class InfoCenterHttpServer:
@@ -1971,7 +1905,7 @@ class InfoCenterHttpServer:
                     self._send_json(200, {"ok": True, "job": state_obj.as_dict()})
                     return
                 if len(parts) == 4 and parts[:2] == ["ops", "nodes"]:
-                    node_instance_id = parts[2]
+                    node_instance_id = unquote(parts[2])
                     action = parts[3]
                     body = self._read_body()
                     if body is None:
@@ -2027,8 +1961,8 @@ class InfoCenterHttpServer:
                     self._send_json(200, {"ok": True})
                     return
                 if len(parts) == 6 and parts[:2] == ["ops", "job-queues"] and parts[3] == "jobs":
-                    owner = str(parts[2] or "").strip()
-                    job_id = str(parts[4] or "").strip()
+                    owner = unquote(parts[2]).strip()
+                    job_id = unquote(parts[4]).strip()
                     action = str(parts[5] or "").strip()
                     direction = "up" if action == "move-up" else ("down" if action == "move-down" else "")
                     if not direction:
@@ -2293,7 +2227,8 @@ class InfoCenterHttpServer:
                         if not self._check_auth():
                             self._send_json(401, {"ok": False, "error": "unauthorized"})
                             return
-                    self._send_json(200, _render_ops_snapshot(state, self.server_ref.job_queue))
+                    since = parse_qs(parsed.query).get("since", [""])[0]
+                    self._send_json(200, _render_ops_snapshot(state, self.server_ref.job_queue, since=since))
                     return
                 if parsed.path == "/ops":
                     if self._requires_auth(parsed.path):

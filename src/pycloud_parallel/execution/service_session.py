@@ -2234,9 +2234,10 @@ class Service(ServiceExecutionSession):
     _last_compensation_decision_log_at: float = field(default=0.0, repr=False)
     _owner_node_blacklist: Dict[str, str] = field(default_factory=dict, repr=False)
     # Backward-compatible alias for older tests/debug scripts. This blacklist now
-    # covers create failures, runtime dependency failures, and repeated disconnects.
+    # covers create failures, dependency failures, and repeated zero-worker failures.
     _create_failure_node_blacklist: Dict[str, str] = field(default_factory=dict, repr=False)
     _last_managed_globals: Optional[Dict[str, object]] = field(default=None, repr=False)
+    _globals_update_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _async_globals_lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
     _async_globals_executor: Optional[ThreadPoolExecutor] = field(default=None, repr=False)
     _async_globals_future: Optional[Future] = field(default=None, repr=False)
@@ -2606,7 +2607,7 @@ class Service(ServiceExecutionSession):
         initial_heartbeat_sec = 0.0
         route_update_sec = 0.0
         persist_cache_sec = 0.0
-        async_update_submit_sec = 0.0
+        globals_sync_sec = 0.0
         attempted = 0
         try:
             desired = max(0, int(spec.get("node_count", 0) or 0))
@@ -2621,7 +2622,7 @@ class Service(ServiceExecutionSession):
             retryable_failed = {node_id for node_id, state in recovery_states.items() if state.retryable}
             excluded = set(deployed_active)
             list_started_at = time.monotonic()
-            with _infocenter_client(spec["infocenter_target"], timeout_sec=float(spec.get("timeout_sec", 600.0) or 600.0)) as infocenter:
+            with _infocenter_client(spec["infocenter_target"], timeout_sec=min(5.0, float(spec.get("timeout_sec") or 5.0))) as infocenter:
                 discovered_nodes = list(
                     infocenter.list_nodes(
                         healthy_only=bool(spec.get("healthy_only", True)),
@@ -2776,13 +2777,8 @@ class Service(ServiceExecutionSession):
                         chunk_size=max(1, int(spec.get("chunk_size", OBJECT_CHUNK_SIZE_BYTES) or OBJECT_CHUNK_SIZE_BYTES)),
                         api_token=str(spec.get("api_token", "") or ""),
                         expected_node_instance_id=node_key,
-                        create_request_id=str(
-                            spec.setdefault("create_request_ids", {}).setdefault(
-                                node_key,
-                                f"service-compensate:{self.owner_client_id}:{self.service_name}:{spec.get('create_request_namespace', '')}:{node_key}",
-                            )
-                        ),
-                        wait_ready=False,
+                        create_request_id=create_request_ids[node_key],
+                        wait_ready=True,
                         timeout_sec=float(spec.get("timeout_sec", 600.0) or 600.0),
                     )
                     with timing_lock:
@@ -2805,7 +2801,7 @@ class Service(ServiceExecutionSession):
                 if node_key:
                     create_request_ids.setdefault(
                         node_key,
-                        f"service-compensate:{self.owner_client_id}:{self.service_name}:{spec.get('create_request_namespace', '')}:{node_key}",
+                        f"service-compensate:{uuid.uuid4().hex}:{node_key}",
                     )
             for item in iter_create_requests_completed(
                 nodes_to_try,
@@ -2822,6 +2818,8 @@ class Service(ServiceExecutionSession):
                     error_message = item.error_message
                 else:
                     node_key, node, client, session, error_message = item.created
+                if session is not None or "create_request_id failed" in error_message.lower():
+                    create_request_ids.pop(node_key, None)
                 if error_message:
                     with self._route_lock:
                         self.failures[node_key] = error_message
@@ -2861,33 +2859,49 @@ class Service(ServiceExecutionSession):
                         client.close()
                     continue
                 initial_heartbeat_sec += time.monotonic() - heartbeat_started_at
-                route_started_at = time.monotonic()
-                with self._route_lock:
-                    if len(self._active_replica_snapshot()) >= desired:
-                        with contextlib.suppress(Exception):
-                            client.close()
-                        continue
-                    old_client = self._clients.pop(node_key, None)
-                    if old_client is not None and old_client is not client:
-                        with contextlib.suppress(Exception):
-                            old_client.close()
-                    self.sessions[node_key] = session
-                    self._clients[node_key] = client
-                    self.nodes[node_key] = node
-                    self._mark_replica_heartbeat_success(node_key, session, allow_new=True)
-                    self.failures.pop(node_key, None)
-                    self._breaker_states.setdefault(node_key, CandidateBreakerState())
-                    added += 1
-                    self._wake_keepalive()
+                with self._globals_update_lock:
+                    digests = {}
+                    if self._last_managed_globals:
+                        sync_started = time.monotonic()
+                        try:
+                            digests, errors = self._update_globals_targets(
+                                self._last_managed_globals, [(node_key, session)], [client],
+                            )
+                            if errors:
+                                raise RuntimeError(str(errors))
+                        except Exception as exc:
+                            self.failures[node_key] = f"compensation globals sync failed: {exc!r}"
+                            with contextlib.suppress(Exception):
+                                session.close(reason="compensation globals sync failed")
+                            with contextlib.suppress(Exception):
+                                client.close()
+                            continue
+                        finally:
+                            globals_sync_sec += time.monotonic() - sync_started
+                    route_started_at = time.monotonic()
+                    with self._route_lock:
+                        if self._closed or node_key in self._active_replica_snapshot() or len(self._active_replica_snapshot()) >= desired:
+                            with contextlib.suppress(Exception):
+                                client.close()
+                            continue
+                        old_client = self._clients.pop(node_key, None)
+                        if old_client is not None and old_client is not client:
+                            with contextlib.suppress(Exception):
+                                old_client.close()
+                        self.globals_digests.update(digests)
+                        self.sessions[node_key] = session
+                        self._clients[node_key] = client
+                        self.nodes[node_key] = node
+                        self._mark_replica_heartbeat_success(node_key, session, allow_new=True)
+                        self.failures.pop(node_key, None)
+                        self._breaker_states.setdefault(node_key, CandidateBreakerState())
+                        added += 1
+                        self._wake_keepalive()
                 route_update_sec += time.monotonic() - route_started_at
             if added:
                 persist_started_at = time.monotonic()
                 self._persist_session_cache()
                 persist_cache_sec += time.monotonic() - persist_started_at
-                if self._last_managed_globals is not None:
-                    async_update_started_at = time.monotonic()
-                    self._submit_async_update_globals(dict(self._last_managed_globals), reason="compensation")
-                    async_update_submit_sec += time.monotonic() - async_update_started_at
                 _emit_owner_notice(
                     f"dynamic compensation added={added} target_nodes={desired} "
                     f"service_name={self.service_name} routes={_format_route_summary(self.route_summary())}"
@@ -2900,7 +2914,7 @@ class Service(ServiceExecutionSession):
                     "service compensation slow service_name=%s desired=%s attempted=%s added=%s "
                     "list_nodes_sec=%.3f select_candidates_sec=%.3f create_rpc_sec=%.3f "
                     "initial_heartbeat_sec=%.3f route_update_sec=%.3f persist_cache_sec=%.3f "
-                    "async_update_submit_sec=%.3f total_sec=%.3f",
+                    "globals_sync_sec=%.3f total_sec=%.3f",
                     self.service_name,
                     max(0, int(spec.get("node_count", 0) or 0)),
                     attempted,
@@ -2911,7 +2925,7 @@ class Service(ServiceExecutionSession):
                     initial_heartbeat_sec,
                     route_update_sec,
                     persist_cache_sec,
-                    async_update_submit_sec,
+                    globals_sync_sec,
                     total_sec,
                 )
             self._compensation_lock.release()
@@ -5117,6 +5131,10 @@ class Service(ServiceExecutionSession):
         return self.put_data(value, format="json", chunk_size=chunk_size, serialization_mode=serialization_mode)
 
     def update_globals(self, values: Dict[str, object]) -> str:
+        with self._globals_update_lock:
+            return self._update_globals_locked(values)
+
+    def _update_globals_locked(self, values: Dict[str, object]) -> str:
         with self._route_lock:
             sessions_snapshot = list(self.sessions.items())
             clients_snapshot = dict(self._clients)
@@ -5131,10 +5149,35 @@ class Service(ServiceExecutionSession):
                 continue
             update_targets.append((node_id, session))
         if not update_targets and sessions_snapshot and not failed_nodes:
-            self._last_managed_globals = dict(values or {})
+            self._last_managed_globals = {**(self._last_managed_globals or {}), **values}
             return ""
         active_clients = [clients_snapshot[node_id] for node_id, _ in update_targets if node_id in clients_snapshot]
 
+        digests, update_failures = self._update_globals_targets(values, update_targets, active_clients)
+        failed_nodes.update(update_failures)
+
+        for node_id, message in failed_nodes.items():
+            with self._route_lock:
+                self.failures[node_id] = message
+                self._discard_active_replica(node_id)
+                self._discard_retry_probe_replica(node_id)
+                self.sessions.pop(node_id, None)
+                self.nodes.pop(node_id, None)
+                client = self._clients.pop(node_id, None)
+            if client is not None:
+                try:
+                    client.close()
+                except Exception:
+                    pass
+
+        if not digests:
+            raise RuntimeError(f"update_globals failed on all nodes: {failed_nodes}")
+        self.globals_digests = dict(digests)
+        self._last_managed_globals = {**(self._last_managed_globals or {}), **values}
+        unique = {digest for digest in digests.values() if str(digest).strip()}
+        return next(iter(unique), "") if len(unique) == 1 else next(iter(digests.values()))
+
+    def _update_globals_targets(self, values, update_targets, active_clients):
         def _update_batch(
             _node_id: str,
             session: ServiceSessionClient,
@@ -5155,7 +5198,7 @@ class Service(ServiceExecutionSession):
                 effective_policy=self.effective_policy,
             )
 
-        digests, update_failures = update_managed_globals_across_replicas(
+        return update_managed_globals_across_replicas(
             upload_clients=active_clients,
             values=values,
             targets=update_targets,
@@ -5166,26 +5209,6 @@ class Service(ServiceExecutionSession):
             update_batch=_update_batch,
             include_empty_digest=True,
         )
-        failed_nodes.update(update_failures)
-
-        for node_id, message in failed_nodes.items():
-            with self._route_lock:
-                self.failures[node_id] = message
-                self.sessions.pop(node_id, None)
-                self.nodes.pop(node_id, None)
-                client = self._clients.pop(node_id, None)
-            if client is not None:
-                try:
-                    client.close()
-                except Exception:
-                    pass
-
-        if not digests:
-            raise RuntimeError(f"update_globals failed on all nodes: {failed_nodes}")
-        self.globals_digests = dict(digests)
-        self._last_managed_globals = dict(values or {})
-        unique = {digest for digest in digests.values() if str(digest).strip()}
-        return next(iter(unique), "") if len(unique) == 1 else next(iter(digests.values()))
 
     def __enter__(self) -> "Service":
         return self

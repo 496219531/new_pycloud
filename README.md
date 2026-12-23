@@ -30,6 +30,25 @@
 pip install pycloud-parallel
 ```
 
+## JobQueue 断点恢复
+
+用 `pycloudctl start-job-orchestrator` 启动的独立编排器默认在运行目录的 `.pycloud_jobs/` 下保存状态，子目录由服务名、节点 ID 和控制面地址决定。使用相同配置重新启动后，可用原来的 `job_id` 查询作业，无需再次提交。直接使用 `JobQueueManager` 时，可传入 `state_dir` 或设置 `PYCLOUD_JOB_STATE_DIR`。以下示例显式指定持久化目录。
+
+```bash
+export PYCLOUD_JOB_STATE_DIR="$HOME/pycloud-state/funds"
+pycloudctl start-job-orchestrator --target local
+```
+
+请使用可信、私有的本机持久化目录，每个目录只允许一个编排器写入。目录内含代码、输入、计算结果和 Python pickle 快照，恢复时会反序列化。不要加载他人提供的状态目录。将 `PYCLOUD_JOB_STATE_DIR` 设为空字符串可关闭恢复。
+
+- 排队顺序、取消和终态会保留。停止编排器会中断在跑的作业，下次启动继续运行。显式取消的作业不会重跑。终态记录和文件沿用 `PYCLOUD_JOB_QUEUE_RETENTION_SEC` 的保留期，默认一小时。
+- 首次派发前，编排器会完整遍历有限的任务生成器，保存按原始索引排列的任务清单、作业参数和全局输入。清单写完前中断时会重新生成。打包提交的代码随清单保存。本地模块导入模式要求入口模块不变，外部依赖和引用数据仍需可用。
+- SQLite WAL 保存调度状态和文件索引。每收到一项结果，编排器先追加写入文件，再提交其索引。重启后按已保存的接收顺序校验并重放结果，缺失或校验失败的项会重新计算。可在作业的 `checkpoint` 查看 `task_count`、`reused_tasks` 和 `completed_tasks`。
+- 调度期间遇到磁盘空间不足或 SQLite 暂时无法写入，`checkpoint.phase` 会显示 `waiting_for_storage`。编排器会等待并重试，此时后续作业也会等待。请释放磁盘空间，保留状态目录。取消或调序请求若写入失败，请在存储恢复后重试。
+- 使用 `--target local` 时，启动会检查保留期内已发布文件的大小，对完成后修改过的文件额外校验 SHA-256。文件缺失、长度异常或校验失败时，作业会重新排队并从逐项检查点重建输出。请用原 `job_id` 获取新结果引用。读取文件时仍会校验内容。
+- 适用于允许重复执行的纯计算。每个原始索引只参与一次本轮汇总，但 `run`、`handle_data` / `handle_result` 和 `finalize` 都可能被重新调用。需要固定输出顺序时，请在 `finalize` 中按原始索引排序。
+- 请为输入快照、逐项结果和最终输出预留磁盘空间。断电可能丢失最近的提交。这一层依赖本地状态目录、原对象存储和外部引用仍然可用，不提供跨机器副本恢复。
+
 ## 长任务的超时设置
 
 `JobQueue.submit()` 的 `submit_timeout_sec` 控制每次远程子任务提交 RPC，默认 60 秒。`result_timeout_sec` 控制子任务连续没有返回结果的时间，默认 600 秒。首批生成、编码和提交完成后开始等待，下载并交付当前批次后，从调用方继续请求下一项时重新计时。下载和调用方处理数据的时间不计入这段等待。直接调用 `TaskPool.imap_unordered()` 时，这两项默认取该调用的 `timeout_sec`。
@@ -50,6 +69,14 @@ terminal = client.wait_for_terminal(job_id, timeout_sec=None)
 无结果超时默认报告失败。对允许重复执行的子任务，可以显式设置 `retry_on_result_timeout=True` 并设置正数 `max_infra_retries`，允许在原任务仍可能运行时重投一次。基础设施故障重试另受 `max_infra_retries` 控制。
 
 `wait_for_results(expected_count=N)` 和 `wait_for_data(expected_count=N)` 收集不足时抛出 `TimeoutError`，已取到的数据可从异常的 `partial_results` 获取。`collect_data(raise_on_error=True)` 中途失败时，异常的 `partial_results` 保留已收集的 `(task_id, data)`，可以在同一会话继续取回其余结果。Service 单次调用使用调用级超时，进程池流式调用按相邻输出之间的空闲时间计时。
+
+### 节点重连
+
+`TaskPool.imap_unordered()` 在批次运行期间刷新可用节点。节点恢复或增加时，后续空出的提交名额会分配给可用节点，已分派且正常执行的任务继续留在原节点。指定 `node_instance_ids` 会固定到具体实例，需要跟随同名节点重启时可使用 `node_ids`。
+
+- 网络短暂中断时，客户端会继续探测原实例。全部节点暂不可用时，任务池在 `result_timeout_sec` 的等待预算内等待重连，保留已接受任务的结果游标。可用节点不足时，后台尝试补充节点的间隔为 5 秒，全部离线时为 1 秒。实际恢复时间还取决于故障检测、重新注册、创建工作进程和同步全局变量。
+- 新实例无法领取旧池的结果。`imap_unordered()` 会按 `max_infra_retries` 的限制重投缺失项，任务可能重复执行。手动 `submit_payloads()` 的任务在确认旧实例丢失后返回 `NodeInstanceLost`，由调用方决定是否重提。
+- `JobQueue.get_job_status()` 返回的 `job.checkpoint` 在运行时提供 `active_nodes` 和 `target_nodes`。全部节点不可用时，`phase` 显示 `reconnecting`。直接使用任务池时可开启 `progress=True` 查看重连提示。
 
 ### 断线恢复与取消
 
@@ -667,6 +694,14 @@ V1 删除旧的本地 `foreach/parallel_for` 辅助入口；请使用 `TaskPool`
 3. 节点不会猜测 `import 名 -> pip 包名`
 4. 白名单会安装到 `code_cache/codes/<sha>/deps`
 5. 同一个 `code_version` 如果使用不同的依赖策略，会直接拒绝，避免缓存语义混乱
+
+## Web 控制台
+
+打开 InfoCenter 或 ControlPlane 的 `/ops` 页面。首页汇总在线节点、运行中的服务、任务池及排队作业，点击对应卡片切换列表。
+
+- 节点页可按名称、地址或标签搜索。筛选“需关注”可查看离线、暂停调度或正在排空的节点。点击“管理”可查看诊断信息、维护标签和备注、调整调度状态。
+- 作业队列展示当前执行阶段、已完成任务数、在线与目标节点数，以及断点恢复时复用的结果数。排队总数按在线编排器上报的统计计算，列表仅展示上报的部分记录。
+- 默认每 5 秒刷新，可切换至 15 秒、30 秒或暂停。页面在后台或打开详情时暂停自动刷新。刷新失败会保留上次快照。右上角可以切换明暗主题或查看原始数据接口。
 
 ## 运维接口
 

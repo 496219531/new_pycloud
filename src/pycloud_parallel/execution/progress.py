@@ -121,6 +121,8 @@ class ProgressReporter:
             f"ok={event.succeeded}, failed={event.failed}, inflight={event.inflight}, "
             f"{event.rate:.1f}/s{eta_text}, elapsed {event.elapsed_sec:.1f}s{error_text}"
         )
+        if event.phase == "reconnecting":
+            text += ", reconnecting"
         is_tty = bool(getattr(stream, "isatty", lambda: False)())
         if is_tty and not final:
             stream.write("\r" + text)

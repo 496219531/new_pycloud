@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import random
 import threading
 import time
 import uuid
@@ -149,6 +150,7 @@ class NodeInfoCenterRegistrar:
         self.tags = list(tags or [])
         self.version = version
         self.metadata = dict(metadata or {})
+        self.ops_metadata_provider: Optional[Callable[[], Dict[str, str]]] = None
         self.fallback_heartbeat_sec = max(1, int(fallback_heartbeat_sec))
         self.rpc_timeout_sec = max(0.1, float(rpc_timeout_sec))
         self.inventory_sync_interval_sec = max(1.0, float(inventory_sync_interval_sec or 30.0))
@@ -172,6 +174,7 @@ class NodeInfoCenterRegistrar:
         self._last_inventory_sync_at = 0.0
         self._force_inventory_sync = True
         self._sync_lock = threading.RLock()
+        self._sync_in_progress = threading.Lock()
         self._closing = False
         self._state_closed_after_lost = False
         self._heartbeat_future: Optional[Future] = None
@@ -257,24 +260,29 @@ class NodeInfoCenterRegistrar:
         return self._sync_now(sync_heartbeat=True)
 
     def _sync_now(self, *, sync_heartbeat: bool = True) -> bool:
-        if not self._sync_lock.acquire(blocking=False):
+        if not self._sync_in_progress.acquire(blocking=False):
             return False
         try:
-            was_registered = bool(self._registered)
-            should_register = not was_registered
-            force_inventory = bool(self._force_inventory_sync)
+            # A failed background heartbeat may have invalidated registration.
+            # Drain before choosing the next RPC and never overlap an inventory
+            # update with a pending heartbeat.
+            self._drain_heartbeat_future()
+            if self._heartbeat_future is not None:
+                return False
+            with self._sync_lock:
+                registered = self._registered
+                force_inventory = self._force_inventory_sync
+            if registered and not force_inventory and not sync_heartbeat:
+                return self._submit_heartbeat_async()
+            try:
+                ok = self._heartbeat_once() if registered else self._register_once()
+                if ok:
+                    self._state_closed_after_lost = False
+                return ok
+            except Exception as exc:
+                return self._handle_sync_exception(exc, was_registered=registered, should_register=not registered)
         finally:
-            self._sync_lock.release()
-        self._drain_heartbeat_future()
-        if was_registered and not should_register and not force_inventory and not sync_heartbeat:
-            return self._submit_heartbeat_async()
-        try:
-            ok = self._register_once() if should_register else self._heartbeat_once()
-            if ok:
-                self._state_closed_after_lost = False
-            return ok
-        except Exception as exc:
-            return self._handle_sync_exception(exc, was_registered=was_registered, should_register=should_register)
+            self._sync_in_progress.release()
 
     def _handle_sync_exception(self, exc: BaseException, *, was_registered: bool, should_register: bool) -> bool:
         if was_registered and _is_unknown_node_error(exc):
@@ -382,6 +390,11 @@ class NodeInfoCenterRegistrar:
                 future.set_result(self._heartbeat_once())
             except BaseException as exc:
                 future.set_exception(exc)
+                # Process connection loss or an unknown node immediately.
+                self._wake_event.set()
+            else:
+                if not self._registered or self._force_inventory_sync:
+                    self._wake_event.set()
 
         threading.Thread(target=_run, name=f"node-registrar-hb-{self.node_id}", daemon=True).start()
         return True
@@ -470,10 +483,19 @@ class NodeInfoCenterRegistrar:
         )
         return True, detailed_reason, elapsed_since_success, lease_ttl
 
-    def _register_once(self) -> bool:
-        snapshot = self.state.registrar_snapshot(include_stopped=True, runtime_limit=10, include_inventory=True)
+    def _report_metadata(self, snapshot) -> Dict[str, str]:
         metadata = dict(self.metadata)
         metadata.update(snapshot.get("service_timing_metadata", {}))
+        if self.ops_metadata_provider is not None:
+            try:
+                metadata.update(self.ops_metadata_provider())
+            except Exception:
+                logger.warning("Could not collect job queue metrics", exc_info=True)
+        return metadata
+
+    def _register_once(self) -> bool:
+        snapshot = self.state.registrar_snapshot(include_stopped=True, runtime_limit=10, include_inventory=True)
+        metadata = self._report_metadata(snapshot)
         metadata["pycloud_version"] = self._pycloud_version()
         accept_service_deploy = bool(snapshot.get("accept_service_deploy", getattr(self.state, "accept_service_deploy", True)))
         metadata["accept_service_deploy"] = "true" if accept_service_deploy else "false"
@@ -585,8 +607,7 @@ class NodeInfoCenterRegistrar:
             include_inventory=include_inventory,
         )
         metrics = dict(snapshot.get("metrics") or {})
-        metadata = dict(self.metadata)
-        metadata.update(snapshot.get("service_timing_metadata", {}))
+        metadata = self._report_metadata(snapshot)
         metadata["pycloud_version"] = self._pycloud_version()
         accept_service_deploy = bool(snapshot.get("accept_service_deploy", getattr(self.state, "accept_service_deploy", True)))
         metadata["accept_service_deploy"] = "true" if accept_service_deploy else "false"
@@ -661,6 +682,8 @@ class NodeInfoCenterRegistrar:
         )
         with self._sync_lock:
             if not resp.get("accepted", False):
+                if "unknown node" in str(resp.get("reason") or resp.get("error") or "").lower():
+                    self._registered = False
                 logger.warning(
                     "[Registrar] node heartbeat advisory rejected by infocenter; keeping local runtime alive "
                     "node_id=%s node_instance_id=%s "
@@ -686,9 +709,17 @@ class NodeInfoCenterRegistrar:
         return True
 
     def _loop(self) -> None:
+        retry_delay = 0.5
         while not self._stop_event.is_set():
+            self._wake_event.clear()
             self._sync_now(sync_heartbeat=False)
             with self._sync_lock:
-                wait_sec = self._next_hb_sec if self._registered else self.fallback_heartbeat_sec
-            self._wake_event.wait(max(1, int(wait_sec)))
-            self._wake_event.clear()
+                registered = self._registered
+                wait_sec = self._next_hb_sec
+            if registered:
+                retry_delay = 0.5
+                self._wake_event.wait(wait_sec)
+            else:
+                # A burst of nodes recovering together should not all retry at once.
+                self._stop_event.wait(retry_delay * random.uniform(0.8, 1.0))
+                retry_delay = min(5.0, float(self.fallback_heartbeat_sec), retry_delay * 2)
