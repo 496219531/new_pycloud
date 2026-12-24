@@ -154,7 +154,8 @@ def _render_markdown(content: str, *, source_path: Path, source_to_output: Dict[
         stripped = line.strip()
         if in_code:
             if stripped.startswith("```"):
-                out.append(f"<pre><code class=\"language-{html.escape(code_lang, quote=True)}\">{html.escape('\\n'.join(code))}</code></pre>")
+                escaped_code = html.escape('\\n'.join(code))
+                out.append(f"<pre><code class=\"language-{html.escape(code_lang, quote=True)}\">{escaped_code}</code></pre>")
                 in_code = False
                 code = []
                 code_lang = ""
@@ -219,7 +220,8 @@ def _render_markdown(content: str, *, source_path: Path, source_to_output: Dict[
     flush_quote()
     close_lists()
     if in_code:
-        out.append(f"<pre><code class=\"language-{html.escape(code_lang, quote=True)}\">{html.escape('\\n'.join(code))}</code></pre>")
+        escaped_code = html.escape('\\n'.join(code))
+        out.append(f"<pre><code class=\"language-{html.escape(code_lang, quote=True)}\">{escaped_code}</code></pre>")
 
     return "\n".join(out), toc
 

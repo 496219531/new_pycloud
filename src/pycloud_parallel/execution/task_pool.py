@@ -3,6 +3,7 @@ from __future__ import annotations
 """Authoritative V1 task-pool implementation."""
 
 import asyncio
+from pycloud_parallel.runtime.executors import _to_thread
 from collections import deque
 from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, as_completed
 import contextlib
@@ -2699,7 +2700,7 @@ class _TaskPoolSessionBase(TaskExecutionSession):
         if progress:
             progress_kwargs["progress"] = progress
             progress_kwargs["progress_interval_sec"] = progress_interval_sec
-        return await asyncio.to_thread(
+        return await _to_thread(
             lambda: self.collect_items(
                 payloads,
                 task_method=task_method,
@@ -4113,7 +4114,7 @@ class _TaskPoolSessionBase(TaskExecutionSession):
         if progress:
             progress_kwargs["progress"] = progress
             progress_kwargs["progress_interval_sec"] = progress_interval_sec
-        return await asyncio.to_thread(
+        return await _to_thread(
             lambda: self.map(
                 values,
                 arg_name=arg_name,

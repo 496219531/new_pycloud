@@ -1358,13 +1358,11 @@ def test_run_job_with_hooks_accepts_blob_ref_payload() -> None:
             return None
 
     fake_pool = _FakePool()
-    with (
-        patch("pycloud_parallel.controlplane.job_queue._create_job_task_pool", return_value=fake_pool),
+    with patch("pycloud_parallel.controlplane.job_queue._create_job_task_pool", return_value=fake_pool), \
         patch(
             "pycloud_parallel.controlplane.job_queue.NodeControlClient.download_object_bytes",
             return_value=module_blob,
-        ),
-    ):
+        ):
         queue._run_job("job-hooks-ref-1")  # noqa: SLF001
 
     job = queue.get_job("job-hooks-ref-1")
@@ -1651,11 +1649,9 @@ def test_run_job_with_hooks_purges_loaded_modules() -> None:
             return None
 
     fake_pool = _FakePool()
-    with (
-        patch("pycloud_parallel.controlplane.job_queue._purge_loaded_artifact_modules") as mocked,
-        patch("pycloud_parallel.controlplane.job_queue.gc.collect") as mocked_gc,
-        patch("pycloud_parallel.controlplane.job_queue._create_job_task_pool", return_value=fake_pool),
-    ):
+    with patch("pycloud_parallel.controlplane.job_queue._purge_loaded_artifact_modules") as mocked, \
+        patch("pycloud_parallel.controlplane.job_queue.gc.collect") as mocked_gc, \
+        patch("pycloud_parallel.controlplane.job_queue._create_job_task_pool", return_value=fake_pool):
         queue._run_job("job-hooks-purge-1")  # noqa: SLF001
 
     job = queue.get_job("job-hooks-purge-1")
@@ -1721,12 +1717,10 @@ def test_run_job_with_hooks_cleans_extracted_dir_without_scheduler_crash(tmp_pat
             return None
 
     fake_pool = _FakePool()
-    with (
-        patch("pycloud_parallel.controlplane.job_queue._load_user_module", return_value=fake_module),
-        patch("pycloud_parallel.controlplane.job_queue._purge_loaded_artifact_modules"),
-        patch("pycloud_parallel.controlplane.job_queue.gc.collect"),
-        patch("pycloud_parallel.controlplane.job_queue._create_job_task_pool", return_value=fake_pool),
-    ):
+    with patch("pycloud_parallel.controlplane.job_queue._load_user_module", return_value=fake_module), \
+        patch("pycloud_parallel.controlplane.job_queue._purge_loaded_artifact_modules"), \
+        patch("pycloud_parallel.controlplane.job_queue.gc.collect"), \
+        patch("pycloud_parallel.controlplane.job_queue._create_job_task_pool", return_value=fake_pool):
         queue._run_job("job-hooks-cleanup-1")  # noqa: SLF001
 
     job = queue.get_job("job-hooks-cleanup-1")

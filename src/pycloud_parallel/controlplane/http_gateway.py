@@ -19,7 +19,7 @@ from .client_transport import (
     _is_http_transport_content_type,
 )
 from pycloud_parallel.controlplane.config import get_service_http_body_limit_bytes
-from pycloud_parallel.controlplane.bounded_http_server import BoundedThreadPoolHTTPServer
+from pycloud_parallel.controlplane.bounded_http_server import BoundedThreadPoolHTTPServer, _response_write_timeout
 from pycloud_parallel.controlplane.netutil import resolve_public_host
 from pycloud_parallel.controlplane.serialization import serialize_arrow_compatible
 
@@ -274,6 +274,7 @@ class ServiceHttpGateway:
                 raw = _encode_http_json_body(data)
                 self._send_body(status_code, raw, content_type="application/json; charset=utf-8")
 
+            @_response_write_timeout
             def _send_body(
                 self,
                 status_code: int,
@@ -297,6 +298,7 @@ class ServiceHttpGateway:
                     if not _is_client_disconnect_error(exc):
                         raise
 
+            @_response_write_timeout
             def _send_stream(self, response: StreamingHttpResponse) -> None:
                 try:
                     self.close_connection = True

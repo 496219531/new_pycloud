@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from urllib.error import URLError
 from urllib.parse import urlencode
@@ -1873,6 +1873,90 @@ def test_registrar_version_prefers_runtime_package_version(monkeypatch):
     )
 
     assert registrar._pycloud_version() == "runtime-registrar-version"
+
+
+@pytest.mark.parametrize("loss_mode", ["heartbeat_timeout", "mark_lost"])
+def test_ops_task_pool_state_tracks_node_loss_and_recovery(monkeypatch, loss_mode):
+    import pycloud_parallel.controlplane.infocenter_state as state_module
+
+    info_state = InfoCenterState(lease_ttl_sec=20, heartbeat_interval_sec=1)
+    now = datetime.now(timezone.utc)
+    monkeypatch.setattr(state_module, "utc_now", lambda: now)
+    info_state.register_node_record(
+        node_instance_id="node-pool-inst",
+        node_id="node-pool",
+        control_addr="127.0.0.1:50061",
+        capacity=8,
+        queue_capacity=128,
+        tags=[],
+        task_pools={
+            "pool-liveness": NodeTaskPoolInfo(
+                pool_id="pool-liveness",
+                owner_client_id="owner",
+                pool_name="pool-liveness",
+                code_version="sha256:test",
+                status="RUNNING",
+                resource_health="running",
+                readiness="ready",
+                worker_count=8,
+                alive_workers=8,
+                task_count=524,
+                inflight=61,
+                create_stage="create_succeeded",
+            )
+        },
+    )
+    before = _render_ops_snapshot(info_state)
+    assert ">RUNNING</span>" in before["fragments"]["ops-pools-body"]
+    assert before["metrics"]["pool_inflight"] == "61"
+
+    if loss_mode == "heartbeat_timeout":
+        now += timedelta(seconds=21)
+    else:
+        info_state.mark_node_lost("node-pool-inst", reason="node stopped")
+
+    lost = _render_ops_snapshot(info_state)
+    body = lost["fragments"]["ops-pools-body"]
+    assert body in _render_ops_page(info_state)
+    assert "class='stale-row'" in body
+    for text in ("LOST", "node_lost", "unavailable"):
+        assert f"class='badge badge-bad'>{text}</span>" in body
+    assert ">RUNNING</span>" not in body
+    assert ">ready</span>" not in body
+    assert "<td>8</td><td>0</td><td>524</td><td>0</td>" in body
+    assert lost["metrics"]["pool_inflight"] == "0"
+    assert lost["content_key"] != before["content_key"]
+
+    node = info_state.list_nodes(healthy_only=False, tags=[], limit=10)[0]
+    serialized = _serialize_node(node)
+    pool = serialized["task_pools"][0]
+    # Keep the reported status for clients, as for service inventory.
+    assert pool["status"] == "RUNNING"
+    assert pool["status_text"] == "LOST"
+    assert pool["resource_health"] == "node_lost"
+    assert pool["readiness"] == "unavailable"
+    assert "heartbeat" in pool["readiness_reason"]
+    assert pool["alive_workers"] == pool["inflight"] == pool["in_flight"] == 0
+    assert serialized["task_pool_count"] == 0
+    assert serialized["task_pool_total_count"] == 1
+    assert node.task_pools["pool-liveness"].readiness == "ready"
+
+    info_state.heartbeat_record(
+        node_instance_id="node-pool-inst", node_id="node-pool", healthy=True,
+    )
+    recovered = _render_ops_snapshot(info_state)
+    body = recovered["fragments"]["ops-pools-body"]
+    assert "stale-row" not in body
+    assert ">RUNNING</span>" in body
+    assert ">running</span>" in body
+    assert ">ready</span>" in body
+    assert "<td>8</td><td>8</td><td>524</td><td>61</td>" in body
+    assert recovered["metrics"]["pool_inflight"] == "61"
+    assert recovered["content_key"] != lost["content_key"]
+    serialized = _serialize_node(info_state.list_nodes(healthy_only=False, tags=[], limit=10)[0])
+    assert serialized["task_pool_count"] == 1
+    assert serialized["task_pools"][0]["status_text"] == "RUNNING"
+    assert serialized["task_pools"][0]["readiness"] == "ready"
 
 
 def test_ops_page_marks_lost_service_instances(tmp_path):

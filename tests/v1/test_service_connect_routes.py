@@ -53,11 +53,9 @@ def test_service_connect_discovery_returns_unified_service_object():
     )
     try:
         assert isinstance(client._transport_client, DiscoveryServiceClient)
-        with (
-            patch.object(type(client), "list_methods", return_value=[{"method": "square"}]) as mocked_methods,
-            patch.object(type(client), "call_balanced", return_value=("node-1", {"ok": True, "data": {"y": 49}})),
-            patch.object(DiscoveryServiceClient, "get_status", return_value={"ok": True, "route_count": 1}) as mocked_status,
-        ):
+        with patch.object(type(client), "list_methods", return_value=[{"method": "square"}]) as mocked_methods, \
+            patch.object(type(client), "call_balanced", return_value=("node-1", {"ok": True, "data": {"y": 49}})), \
+            patch.object(DiscoveryServiceClient, "get_status", return_value={"ok": True, "route_count": 1}) as mocked_status:
             assert client.methods == ["square"]
             assert isinstance(client.square, _CallProxy)
             assert client.square.sync(x=7) == {"y": 49}
@@ -77,11 +75,9 @@ def test_service_connect_gateway_returns_unified_service_object():
     )
     try:
         assert isinstance(client._transport_client, GatewayServiceClient)
-        with (
-            patch.object(type(client), "list_methods", return_value=[{"method": "square"}]) as mocked_methods,
-            patch.object(type(client), "call_balanced", return_value=("gateway", {"ok": True, "data": {"y": 64}})),
-            patch.object(GatewayServiceClient, "get_status", return_value={"ok": True, "route_count": 1}) as mocked_status,
-        ):
+        with patch.object(type(client), "list_methods", return_value=[{"method": "square"}]) as mocked_methods, \
+            patch.object(type(client), "call_balanced", return_value=("gateway", {"ok": True, "data": {"y": 64}})), \
+            patch.object(GatewayServiceClient, "get_status", return_value={"ok": True, "route_count": 1}) as mocked_status:
             assert client.methods == ["square"]
             assert isinstance(client.square, _CallProxy)
             assert client.square.sync(x=8) == {"y": 64}
@@ -100,8 +96,7 @@ def test_service_connect_gateway_stream_proxy_yields_items():
         validate_on_init=False,
     )
     try:
-        with (
-            patch.object(type(client), "list_methods", return_value=[{"method": "count"}]),
+        with patch.object(type(client), "list_methods", return_value=[{"method": "count"}]), \
             patch.object(
                 GatewayServiceClient,
                 "stream_call",
@@ -112,8 +107,7 @@ def test_service_connect_gateway_stream_proxy_yields_items():
                         {"event": "done", "ok": True, "item_count": 2},
                     ]
                 ),
-            ) as mocked_stream,
-        ):
+            ) as mocked_stream:
             assert list(client.count.stream()) == [1, 2]
         mocked_stream.assert_called_once()
     finally:
@@ -121,8 +115,7 @@ def test_service_connect_gateway_stream_proxy_yields_items():
 
 
 def test_service_connect_discovery_retries_briefly_when_routes_are_not_ready():
-    with (
-        patch.object(DiscoveryServiceClient, "refresh_routes", return_value=[]) as mocked_refresh,
+    with patch.object(DiscoveryServiceClient, "refresh_routes", return_value=[]) as mocked_refresh, \
         patch.object(
             DiscoveryServiceClient,
             "get_status",
@@ -130,9 +123,8 @@ def test_service_connect_discovery_retries_briefly_when_routes_are_not_ready():
                 {"ok": True, "route_count": 0},
                 {"ok": True, "route_count": 1},
             ],
-        ) as mocked_status,
-        patch("pycloud_parallel.execution.service_session.time.sleep", return_value=None) as mocked_sleep,
-    ):
+        ) as mocked_status, \
+        patch("pycloud_parallel.execution.service_session.time.sleep", return_value=None) as mocked_sleep:
         client = Service.connect(
             target="127.0.0.1:50051",
             service_name="svc-demo",
@@ -151,18 +143,16 @@ def test_service_connect_discovery_retries_briefly_when_routes_are_not_ready():
 
 
 def test_service_connect_discovery_empty_route_details_do_not_recurse():
-    with (
-        patch.object(DiscoveryServiceClient, "refresh_routes", return_value=[]),
+    with patch.object(DiscoveryServiceClient, "refresh_routes", return_value=[]), \
         patch.object(
             DiscoveryServiceClient,
             "get_status",
             return_value={"ok": True, "route_count": 1, "routes": []},
-        ),
+        ), \
         patch(
             "pycloud_parallel.execution.service_session._ConnectedService._discover_routes_from_nodes",
             side_effect=AssertionError("policy refresh should not rediscover routes"),
-        ),
-    ):
+        ):
         client = Service.connect(
             target="127.0.0.1:50051",
             service_name="svc-demo",
@@ -205,11 +195,9 @@ def test_service_connect_inherits_deploy_bound_policy_from_routes():
         policy_id="pickle_internal_heavy",
     )
     route_status = {"ok": True, "route_count": 1, "routes": [_serialize_route(route)]}
-    with (
-        patch.object(DiscoveryServiceClient, "refresh_routes", return_value=[route]),
-        patch.object(DiscoveryServiceClient, "list_routes", return_value=[route]),
-        patch.object(DiscoveryServiceClient, "get_status", return_value=route_status),
-    ):
+    with patch.object(DiscoveryServiceClient, "refresh_routes", return_value=[route]), \
+        patch.object(DiscoveryServiceClient, "list_routes", return_value=[route]), \
+        patch.object(DiscoveryServiceClient, "get_status", return_value=route_status):
         client = Service.connect(
             target="127.0.0.1:50051",
             service_name="svc-demo",
@@ -257,10 +245,8 @@ def test_service_connect_rejects_mixed_route_policy_metadata():
     route_b["node_instance_id"] = "node-2-inst"
     route_b["node_id"] = "node-2"
     route_b["policy_id"] = "pickle_internal_heavy"
-    with (
-        patch.object(DiscoveryServiceClient, "refresh_routes", return_value=[]),
-        patch.object(DiscoveryServiceClient, "get_status", return_value={"ok": True, "route_count": 2, "routes": [route_a, route_b]}),
-    ):
+    with patch.object(DiscoveryServiceClient, "refresh_routes", return_value=[]), \
+        patch.object(DiscoveryServiceClient, "get_status", return_value={"ok": True, "route_count": 2, "routes": [route_a, route_b]}):
         try:
             Service.connect(
                 target="127.0.0.1:50051",

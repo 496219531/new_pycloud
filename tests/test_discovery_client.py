@@ -276,17 +276,15 @@ def test_discovery_service_client_call_tries_all_candidate_routes():
 
     client = DiscoveryServiceClient("127.0.0.1:50051", timeout_sec=8.0)
     try:
-        with (
-            patch.object(client._route_cache, "select_route", side_effect=select_route),
-            patch.object(client._route_cache, "get_routes", return_value=routes),
-            patch.object(client._route_cache, "refresh", return_value=routes),
-            patch.object(client._route_cache, "mark_failure", side_effect=lambda route, error: failures.append((route.service_id, error))),
-            patch.object(client._route_cache, "mark_success", side_effect=lambda route: successes.append(route.service_id)),
+        with patch.object(client._route_cache, "select_route", side_effect=select_route), \
+            patch.object(client._route_cache, "get_routes", return_value=routes), \
+            patch.object(client._route_cache, "refresh", return_value=routes), \
+            patch.object(client._route_cache, "mark_failure", side_effect=lambda route, error: failures.append((route.service_id, error))), \
+            patch.object(client._route_cache, "mark_success", side_effect=lambda route: successes.append(route.service_id)), \
             patch(
                 "pycloud_parallel.controlplane.discovery_client.client_mod._call_route_http",
                 side_effect=fake_call,
-            ),
-        ):
+            ):
             result = client.call(service_name="svc-demo", method="square", payload={"x": 7})
         assert result["data"] == {"route": "svc-id-3"}
         assert [item[0] for item in failures] == ["svc-id-1", "svc-id-2"]
@@ -342,11 +340,9 @@ class TestDiscoveryConnectedService:
         )
         client = _connect_discovery_service(validate_on_init=False)
         try:
-            with (
-                patch.object(client._route_cache, "select_route", side_effect=[primary, retry]) as mocked_select,
-                patch.object(client._route_cache, "refresh", return_value=[retry]) as mocked_refresh,
-                patch.object(type(client), "_list_methods_via_route", side_effect=[RuntimeError("stale route"), [{"method": "square"}]]),
-            ):
+            with patch.object(client._route_cache, "select_route", side_effect=[primary, retry]) as mocked_select, \
+                patch.object(client._route_cache, "refresh", return_value=[retry]) as mocked_refresh, \
+                patch.object(type(client), "_list_methods_via_route", side_effect=[RuntimeError("stale route"), [{"method": "square"}]]):
                 assert client.methods == ["square"]
             assert mocked_select.call_count == 2
             mocked_refresh.assert_called_once_with("svc-demo", force=True)
@@ -389,21 +385,19 @@ class TestDiscoveryConnectedService:
 
         client = _connect_discovery_service(timeout_sec=8.0, validate_on_init=False)
         try:
-            with (
-                patch.object(type(client), "_ensure_effective_policy_loaded", return_value=None),
-                patch.object(type(client), "_prepare_discovery_route_payload", side_effect=lambda _route, _payload: _payload),
-                patch.object(client._route_cache, "select_route", side_effect=select_route),
-                patch.object(client._route_cache, "get_routes", return_value=routes),
-                patch.object(client._route_cache, "refresh", return_value=routes),
-                patch.object(client._route_cache, "mark_failure", side_effect=lambda route, error: failures.append((route.service_id, error))),
-                patch.object(client._route_cache, "mark_success", side_effect=lambda route: successes.append(route.service_id)),
+            with patch.object(type(client), "_ensure_effective_policy_loaded", return_value=None), \
+                patch.object(type(client), "_prepare_discovery_route_payload", side_effect=lambda _route, _payload: _payload), \
+                patch.object(client._route_cache, "select_route", side_effect=select_route), \
+                patch.object(client._route_cache, "get_routes", return_value=routes), \
+                patch.object(client._route_cache, "refresh", return_value=routes), \
+                patch.object(client._route_cache, "mark_failure", side_effect=lambda route, error: failures.append((route.service_id, error))), \
+                patch.object(client._route_cache, "mark_success", side_effect=lambda route: successes.append(route.service_id)), \
                 patch.object(
                     client._route_cache,
                     "record_call_observation",
                     side_effect=lambda *args, **kwargs: observations.append(kwargs),
-                ),
-                patch.object(client._client_mod, "_call_route_http", side_effect=fake_call),
-            ):
+                ), \
+                patch.object(client._client_mod, "_call_route_http", side_effect=fake_call):
                 result = client.call_sync("square", x=7)
             assert result == {"route": "svc-id-3"}
             assert [item[0] for item in failures] == ["svc-id-1", "svc-id-2"]
@@ -439,16 +433,14 @@ class TestDiscoveryConnectedService:
 
         client = _connect_discovery_service(timeout_sec=8.0, validate_on_init=False)
         try:
-            with (
-                patch.object(type(client), "_ensure_effective_policy_loaded", return_value=None),
-                patch.object(type(client), "_prepare_discovery_route_payload", side_effect=prepare_payload),
-                patch.object(client._route_cache, "select_route", side_effect=select_route),
-                patch.object(client._route_cache, "get_routes", return_value=routes),
-                patch.object(client._route_cache, "refresh", return_value=routes),
-                patch.object(client._route_cache, "mark_failure", side_effect=lambda route, error: failures.append((route.service_id, error))),
-                patch.object(client._route_cache, "mark_success", side_effect=lambda route: successes.append(route.service_id)),
-                patch.object(client._client_mod, "_call_route_http", side_effect=fake_call),
-            ):
+            with patch.object(type(client), "_ensure_effective_policy_loaded", return_value=None), \
+                patch.object(type(client), "_prepare_discovery_route_payload", side_effect=prepare_payload), \
+                patch.object(client._route_cache, "select_route", side_effect=select_route), \
+                patch.object(client._route_cache, "get_routes", return_value=routes), \
+                patch.object(client._route_cache, "refresh", return_value=routes), \
+                patch.object(client._route_cache, "mark_failure", side_effect=lambda route, error: failures.append((route.service_id, error))), \
+                patch.object(client._route_cache, "mark_success", side_effect=lambda route: successes.append(route.service_id)), \
+                patch.object(client._client_mod, "_call_route_http", side_effect=fake_call):
                 result = client.call_sync("square", x=7)
             assert result == {"route": "svc-id-2"}
             assert [item[0] for item in failures] == ["svc-id-1"]
@@ -468,15 +460,13 @@ class TestDiscoveryConnectedService:
 
         client = _connect_discovery_service(timeout_sec=8.0, validate_on_init=False)
         try:
-            with (
-                patch.object(type(client), "_ensure_effective_policy_loaded", return_value=None),
-                patch.object(type(client), "_prepare_discovery_route_payload", side_effect=lambda _route, _payload: _payload),
-                patch.object(client._route_cache, "select_route", return_value=routes[0]) as mocked_select,
-                patch.object(client._route_cache, "get_routes", return_value=routes),
-                patch.object(client._route_cache, "mark_failure", side_effect=lambda route, error: failures.append((route.service_id, error))),
-                patch.object(client._route_cache, "release_route", side_effect=lambda route: releases.append(route.service_id)),
-                patch.object(client._client_mod, "_call_route_http", side_effect=fake_call),
-            ):
+            with patch.object(type(client), "_ensure_effective_policy_loaded", return_value=None), \
+                patch.object(type(client), "_prepare_discovery_route_payload", side_effect=lambda _route, _payload: _payload), \
+                patch.object(client._route_cache, "select_route", return_value=routes[0]) as mocked_select, \
+                patch.object(client._route_cache, "get_routes", return_value=routes), \
+                patch.object(client._route_cache, "mark_failure", side_effect=lambda route, error: failures.append((route.service_id, error))), \
+                patch.object(client._route_cache, "release_route", side_effect=lambda route: releases.append(route.service_id)), \
+                patch.object(client._client_mod, "_call_route_http", side_effect=fake_call):
                 with pytest.raises(RuntimeError, match="bad args"):
                     client.call_sync("square", x=7)
             assert mocked_select.call_count == 1
@@ -535,14 +525,12 @@ class TestDiscoveryConnectedService:
         try:
             monkeypatch.setattr("pycloud_parallel.controlplane.remote_payload._estimate_managed_global_inline_size", fake_estimate)
             monkeypatch.setattr("pycloud_parallel.controlplane.remote_payload._put_data_via_clients", fake_put)
-            with (
-                patch.object(client._route_cache, "select_route", return_value=primary),
-                patch.object(client._route_cache, "get_routes", return_value=[stale, primary]),
+            with patch.object(client._route_cache, "select_route", return_value=primary), \
+                patch.object(client._route_cache, "get_routes", return_value=[stale, primary]), \
                 patch(
                     "pycloud_parallel.controlplane.discovery_client.client_mod._call_route_http",
                     return_value={"ok": True, "data": {"y": 81}},
-                ),
-            ):
+                ):
                 result = client.call_sync("square", blob="x" * 2048)
             assert result == {"y": 81}
             assert uploads == [[f"http://{primary.control_addr}"]]
@@ -651,10 +639,8 @@ class TestDiscoveryConnectedService:
             return {"ok": True, "data": {"route": route.service_id}}
 
         try:
-            with (
-                patch.object(type(client), "_prepare_discovery_route_payload", side_effect=lambda _route, payload: payload),
-                patch.object(client._client_mod, "_call_route_http", side_effect=_call),
-            ):
+            with patch.object(type(client), "_prepare_discovery_route_payload", side_effect=lambda _route, payload: payload), \
+                patch.object(client._client_mod, "_call_route_http", side_effect=_call):
                 results = asyncio.run(client.acall_all("square", {"x": 7}, max_concurrency=2))
             assert {node_id for node_id, _response, error in results if error is None} == {
                 route.node_instance_id for route in routes
@@ -1026,14 +1012,12 @@ def test_low_level_discovery_client_force_refreshes_after_cached_routes_exhauste
         return {"ok": True, "data": {"route": route.service_id}}
 
     try:
-        with (
-            patch.object(InfoCenterClient, "list_service_routes", autospec=True, return_value=[new_route]) as refreshed,
+        with patch.object(InfoCenterClient, "list_service_routes", autospec=True, return_value=[new_route]) as refreshed, \
             patch(
                 "pycloud_parallel.controlplane.discovery_client.client_mod._prepare_remote_call_payload",
                 side_effect=lambda _clients, payload, **_kwargs: payload,
-            ),
-            patch("pycloud_parallel.controlplane.discovery_client.client_mod._call_route_http", side_effect=_call),
-        ):
+            ), \
+            patch("pycloud_parallel.controlplane.discovery_client.client_mod._call_route_http", side_effect=_call):
             response = client.call(service_name="svc-demo", method="square", payload={"x": 2})
         assert response["data"] == {"route": new_route.service_id}
         assert calls == [old_route.service_id, new_route.service_id]
@@ -1050,11 +1034,9 @@ def test_connected_discovery_normal_call_uses_cached_route_without_infocenter_rp
         routes=[route],
     )
     try:
-        with (
-            patch.object(InfoCenterClient, "list_service_routes", side_effect=AssertionError("unexpected refresh")),
-            patch.object(type(client), "_prepare_discovery_route_payload", side_effect=lambda _route, payload: payload),
-            patch.object(client._client_mod, "_call_route_http", return_value={"ok": True, "data": {"y": 49}}),
-        ):
+        with patch.object(InfoCenterClient, "list_service_routes", side_effect=AssertionError("unexpected refresh")), \
+            patch.object(type(client), "_prepare_discovery_route_payload", side_effect=lambda _route, payload: payload), \
+            patch.object(client._client_mod, "_call_route_http", return_value={"ok": True, "data": {"y": 49}}):
             node_id, response = client.call_balanced("square", {"x": 7}, refresh_status=False)
         assert node_id == route.node_instance_id
         assert response["data"] == {"y": 49}
@@ -1084,21 +1066,19 @@ def test_connected_discovery_failure_refreshes_once_and_honors_max_attempts():
         routes=routes,
     )
     try:
-        with (
-            patch.object(type(client), "_prepare_discovery_route_payload", side_effect=lambda _route, payload: payload),
-            patch.object(client._route_cache, "refresh", wraps=client._route_cache.refresh) as mocked_refresh,
+        with patch.object(type(client), "_prepare_discovery_route_payload", side_effect=lambda _route, payload: payload), \
+            patch.object(client._route_cache, "refresh", wraps=client._route_cache.refresh) as mocked_refresh, \
             patch.object(
                 InfoCenterClient,
                 "list_service_routes",
                 autospec=True,
                 return_value=routes,
-            ),
+            ), \
             patch.object(
                 client._client_mod,
                 "_call_route_http",
                 side_effect=DiscoveryCallError(status_code=502, data={"ok": False, "error": "route failed"}),
-            ) as mocked_call,
-        ):
+            ) as mocked_call:
             with pytest.raises(RuntimeError, match="2 attempt"):
                 client.call_balanced("square", {"x": 7}, refresh_status=False, max_attempts=2)
         assert mocked_call.call_count == 2
@@ -1117,11 +1097,9 @@ def test_connected_discovery_explicit_refresh_fetches_routes_once():
         refreshed_at=datetime.now(timezone.utc) - timedelta(seconds=30),
     )
     try:
-        with (
-            patch.object(InfoCenterClient, "list_service_routes", autospec=True, return_value=[route]) as mocked_routes,
-            patch.object(type(client), "_prepare_discovery_route_payload", side_effect=lambda _route, payload: payload),
-            patch.object(client._client_mod, "_call_route_http", return_value={"ok": True, "data": {"y": 49}}),
-        ):
+        with patch.object(InfoCenterClient, "list_service_routes", autospec=True, return_value=[route]) as mocked_routes, \
+            patch.object(type(client), "_prepare_discovery_route_payload", side_effect=lambda _route, payload: payload), \
+            patch.object(client._client_mod, "_call_route_http", return_value={"ok": True, "data": {"y": 49}}):
             client.call_balanced("square", {"x": 7}, refresh_status=True)
         assert mocked_routes.call_count == 1
     finally:

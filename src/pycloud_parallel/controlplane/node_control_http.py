@@ -24,6 +24,7 @@ from google.protobuf import json_format
 
 from pycloud_parallel.controlplane.bounded_http_server import (
     BoundedThreadPoolHTTPServer,
+    _response_write_timeout,
     DEFAULT_HTTP_QUEUE_CAPACITY,
 )
 
@@ -1221,6 +1222,7 @@ class NodeControlHttpServer:
                     return
                 self._send(*app.object_app.handle_post_stream(self.path, self.headers, self.rfile, content_length=length))
 
+            @_response_write_timeout
             def _send(self, status_code: int, headers: Dict[str, str], raw: bytes) -> None:
                 self.send_response(int(status_code))
                 for key, value in dict(headers or {}).items():
@@ -1248,6 +1250,7 @@ class NodeControlHttpServer:
                             return
                         raise
 
+            @_response_write_timeout
             def _send_stream(self, response: StreamingHttpResponse) -> None:
                 self.close_connection = True
                 self.send_response(int(response.status_code or 200))

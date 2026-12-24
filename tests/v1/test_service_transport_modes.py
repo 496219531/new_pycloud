@@ -147,19 +147,17 @@ def test_service_connect_propagates_serialization_mode_to_transport_client():
             validate_on_init=False,
         )
         try:
-            with (
-                patch.object(type(client), "list_methods", return_value=[{"method": "echo"}]),
-                patch.object(client._route_cache, "select_route", return_value=route),
-                patch.object(client._route_cache, "mark_success", return_value=None),
+            with patch.object(type(client), "list_methods", return_value=[{"method": "echo"}]), \
+                patch.object(client._route_cache, "select_route", return_value=route), \
+                patch.object(client._route_cache, "mark_success", return_value=None), \
                 patch(
                     "pycloud_parallel.execution.service_session._ConnectedService._prepare_discovery_route_payload",
                     return_value={"value": 1},
-                ),
+                ), \
                 patch(
                     "pycloud_parallel.controlplane.discovery_client.client_mod._call_route_http",
                     return_value={"ok": True, "data": {"mode": mode}},
-                ) as mocked_call,
-                ):
+                ) as mocked_call:
                     result = client.echo.sync(value=1)
             assert result == {"mode": mode}
             if mode == "legacy_v1":

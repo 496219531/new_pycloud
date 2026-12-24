@@ -523,6 +523,29 @@ def _task_pool_resource_health_text(
     return "running"
 
 
+def _task_pool_display_state(pool: NodeTaskPoolInfo, *, node_healthy: bool) -> Dict[str, str]:
+    # Inventory is the last node report; it cannot establish liveness after node loss.
+    if not node_healthy:
+        return {
+            "status_text": "LOST",
+            "resource_health": "node_lost",
+            "readiness": "unavailable",
+            "readiness_reason": "node is offline or heartbeat timed out",
+        }
+    return {
+        "status_text": str(pool.status),
+        "resource_health": str(pool.resource_health or "") or _task_pool_resource_health_text(
+            node_healthy=True,
+            status=pool.status,
+            alive_workers=pool.alive_workers,
+            stop_reason=pool.stop_reason or pool.failure_reason,
+            degraded=pool.degraded,
+        ),
+        "readiness": str(pool.readiness or ""),
+        "readiness_reason": str(pool.readiness_reason or ""),
+    }
+
+
 def _ops_badge(text: object, tone: str = "neutral") -> str:
     return f"<span class='badge badge-{html.escape(str(tone), quote=True)}'>{html.escape(str(text))}</span>"
 
@@ -539,7 +562,7 @@ def _ops_status_badge(text: object) -> str:
         tone = "good"
     elif normalized in {"STARTING", "DRAINING", "PENDING", "WAITING"}:
         tone = "warn"
-    elif normalized in {"STOPPED", "FAILED", "LOST", "NO", "ERROR"}:
+    elif normalized in {"STOPPED", "FAILED", "LOST", "NODE_LOST", "UNAVAILABLE", "NO", "ERROR"}:
         tone = "bad"
     else:
         tone = "neutral"
@@ -628,7 +651,7 @@ def _serialize_node(state) -> Dict[str, object]:
         for svc in sorted(state.services.values(), key=lambda item: (item.service_name, item.service_id))
     ]
     task_pools = sorted(state.task_pools.values(), key=lambda item: (item.created_at, item.pool_name, item.pool_id), reverse=True)
-    active_task_pools = [pool for pool in task_pools if str(pool.status or "").strip().upper() in {"RUNNING", "DEGRADED"}]
+    active_task_pools = [pool for pool in task_pools if state.healthy and str(pool.status or "").strip().upper() in {"RUNNING", "DEGRADED"}]
     loaded_services = sorted({svc["service_name"] for svc in services})
     return {
         "node_instance_id": state.node_instance_id,
@@ -679,15 +702,7 @@ def _serialize_node(state) -> Dict[str, object]:
                 "pool_name": str(pool.pool_name),
                 "code_version": str(pool.code_version),
                 "status": str(pool.status),
-                "resource_health": str(getattr(pool, "resource_health", "") or "") or _task_pool_resource_health_text(
-                    node_healthy=bool(state.healthy),
-                    status=pool.status,
-                    alive_workers=int(pool.alive_workers if state.healthy else 0),
-                    stop_reason=getattr(pool, "stop_reason", "") or getattr(pool, "failure_reason", ""),
-                    degraded=getattr(pool, "degraded", False),
-                ),
-                "readiness": str(getattr(pool, "readiness", "") or ""),
-                "readiness_reason": str(getattr(pool, "readiness_reason", "") or ""),
+                **_task_pool_display_state(pool, node_healthy=bool(state.healthy)),
                 "create_stage": str(getattr(pool, "create_stage", "") or ""),
                 "operation_id": str(getattr(pool, "operation_id", "") or ""),
                 "operation_updated_at": (
@@ -1286,13 +1301,7 @@ def _render_ops_page(state: InfoCenterState, job_queue: Optional[JobQueueManager
             timing = pool_timing_map.get(str(pool.pool_id), {})
             pool_alive_workers = int(getattr(pool, "alive_workers", 0) if node_healthy else 0)
             pool_stop_reason = str(getattr(pool, "stop_reason", "") or getattr(pool, "failure_reason", "") or "")
-            pool_resource_health = str(getattr(pool, "resource_health", "") or "") or _task_pool_resource_health_text(
-                node_healthy=node_healthy,
-                status=getattr(pool, "status", ""),
-                alive_workers=pool_alive_workers,
-                stop_reason=pool_stop_reason,
-                degraded=getattr(pool, "degraded", False),
-            )
+            pool_display = _task_pool_display_state(pool, node_healthy=node_healthy)
             pool_dependency_modules = _method_failures_for_display(getattr(pool, "method_failures", {}) or {})
             pool_entries.append((
                 getattr(pool, "created_at", None),
@@ -1302,14 +1311,14 @@ def _render_ops_page(state: InfoCenterState, job_queue: Optional[JobQueueManager
                 f"<td>{html.escape(pool.pool_name)}</td>"
                 f"<td>{html.escape(pool.pool_id)}</td>"
                 f"<td>{html.escape(pool.owner_client_id)}</td>"
-                f"<td>{_ops_status_badge(pool.status)}</td>"
-                f"<td>{_ops_status_badge(pool_resource_health)}</td>"
-                f"<td>{_ops_status_badge(str(getattr(pool, 'readiness', '') or '-'))}</td>"
+                f"<td>{_ops_status_badge(pool_display['status_text'])}</td>"
+                f"<td>{_ops_status_badge(pool_display['resource_health'])}</td>"
+                f"<td>{_ops_status_badge(pool_display['readiness'] or '-')}</td>"
                 f"<td>{html.escape(str(getattr(pool, 'create_stage', '') or '-'))}</td>"
                 f"<td>{pool.worker_count}</td>"
                 f"<td>{pool_alive_workers}</td>"
                 f"<td>{pool.task_count}</td>"
-                f"<td>{int(getattr(pool, 'inflight', 0) or 0)}</td>"
+                f"<td>{int(getattr(pool, 'inflight', 0) or 0) if node_healthy else 0}</td>"
                 f"<td>{html.escape(str(timing.get('call_count', '-')))}</td>"
                 f"<td>{html.escape(str(timing.get('error_count', '-')))}</td>"
                 f"<td>{html.escape(str(timing.get('avg_total_ms', '-')))}</td>"
@@ -1323,7 +1332,7 @@ def _render_ops_page(state: InfoCenterState, job_queue: Optional[JobQueueManager
                 f"<td>{html.escape(_dt_text(pool.created_at))}</td>"
                 f"<td>{html.escape(_dt_text(pool.last_heartbeat_at))}</td>"
                 f"<td>{html.escape(_dt_text(pool.lease_expire_at))}</td>"
-                f"<td>{html.escape(str(getattr(pool, 'readiness_reason', '') or '-'))}</td>"
+                f"<td>{html.escape(pool_display['readiness_reason'] or '-')}</td>"
                 f"<td>{html.escape(pool_dependency_modules or '-')}</td>"
                 f"<td>{html.escape(_failure_text_with_time(pool_stop_reason, getattr(pool, 'failure_at', None)))}</td>"
                 "</tr>"

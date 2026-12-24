@@ -81,14 +81,12 @@ def test_gateway_service_client_falls_back_pickle_request_to_structured(caplog):
     from pycloud_parallel.controlplane.gateway_client import GatewayServiceClient
 
     client = GatewayServiceClient("127.0.0.1:50051", timeout_sec=5.0)
-    with (
-        patch.object(client, "get_status", return_value={"ok": True, "route_count": 1, "routes": []}),
+    with patch.object(client, "get_status", return_value={"ok": True, "route_count": 1, "routes": []}), \
         patch(
             "pycloud_parallel.controlplane.gateway_client.client_mod._http_json_request",
             return_value={"ok": True, "data": {"y": 49}},
-        ) as mocked_http,
-        caplog.at_level("WARNING"),
-    ):
+        ) as mocked_http, \
+        caplog.at_level("WARNING"):
         result = client.call(
             service_name="svc-demo",
             method="run",
@@ -109,13 +107,11 @@ def test_gateway_service_client_does_not_use_route_aware_staging_when_status_suc
     routes = [{"control_addr": "127.0.0.1:50061"}]
 
     client = GatewayServiceClient("127.0.0.1:50051", timeout_sec=5.0)
-    with (
-        patch.object(client, "get_status", return_value={"ok": True, "route_count": 1, "routes": routes}),
+    with patch.object(client, "get_status", return_value={"ok": True, "route_count": 1, "routes": routes}), \
         patch(
             "pycloud_parallel.controlplane.gateway_client.client_mod._http_json_request",
             return_value={"ok": True, "data": {"y": 49}},
-        ) as mocked_http,
-    ):
+        ) as mocked_http:
         result = client.call(service_name="svc-demo", method="run", payload={"blob": "x" * 2048}, timeout_sec=5.0)
 
     assert result == {"ok": True, "data": {"y": 49}}
@@ -128,16 +124,14 @@ def test_gateway_service_client_does_not_use_cached_routes_for_payload_staging(m
     routes = [{"control_addr": "127.0.0.1:50061"}]
 
     client = GatewayServiceClient("127.0.0.1:50051", timeout_sec=5.0)
-    with (
-        patch.object(client, "get_status", side_effect=[
+    with patch.object(client, "get_status", side_effect=[
             {"ok": True, "route_count": 1, "routes": routes},
             RuntimeError("status boom"),
-        ]),
+        ]), \
         patch(
             "pycloud_parallel.controlplane.gateway_client.client_mod._http_json_request",
             return_value={"ok": True, "data": {"y": 81}},
-        ),
-    ):
+        ):
         client.call(service_name="svc-demo", method="run", payload={"blob": "x" * 2048}, timeout_sec=5.0)
         client.call(service_name="svc-demo", method="run", payload={"blob": "y" * 2048}, timeout_sec=5.0)
 
@@ -146,13 +140,11 @@ def test_gateway_service_client_status_failure_without_cache_allows_small_payloa
     from pycloud_parallel.controlplane.gateway_client import GatewayServiceClient
 
     client = GatewayServiceClient("127.0.0.1:50051", timeout_sec=5.0)
-    with (
-        patch.object(client, "get_status", side_effect=RuntimeError("status boom")),
+    with patch.object(client, "get_status", side_effect=RuntimeError("status boom")), \
         patch(
             "pycloud_parallel.controlplane.gateway_client.client_mod._http_json_request",
             return_value={"ok": True, "data": {"y": 16}},
-        ) as mocked_http,
-    ):
+        ) as mocked_http:
         result = client.call(service_name="svc-demo", method="run", payload={"x": 4}, timeout_sec=5.0)
 
     assert result == {"ok": True, "data": {"y": 16}}
@@ -170,10 +162,8 @@ def test_gateway_service_client_status_failure_without_cache_rejects_large_paylo
     )
     payload = {"blob": "x" * (threshold_bytes + 1024)}
     client = GatewayServiceClient("127.0.0.1:50051", timeout_sec=5.0)
-    with (
-        patch.object(client, "get_status", side_effect=RuntimeError("status boom")),
-        patch("pycloud_parallel.controlplane.gateway_client.client_mod._http_json_request") as mocked_http,
-    ):
+    with patch.object(client, "get_status", side_effect=RuntimeError("status boom")), \
+        patch("pycloud_parallel.controlplane.gateway_client.client_mod._http_json_request") as mocked_http:
         with pytest.raises(ValueError, match="gateway payload is too large"):
             client.call(
                 service_name="svc-demo",

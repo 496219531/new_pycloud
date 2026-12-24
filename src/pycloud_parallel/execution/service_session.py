@@ -5319,8 +5319,9 @@ class Service(ServiceExecutionSession):
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         _emit_owner_notice(
-                            f"join timeout reached service_name={self.service_name} "
-                            f"timeout_sec={max(0.0, float(timeout or 0.0)):.3f}"
+                            f"join wait interval elapsed service_name={self.service_name} "
+                            f"wait_sec={max(0.0, float(timeout or 0.0)):.3f}; "
+                            "owner keepalive still running; no service stop requested"
                         )
                         return
                     current_wait = min(wait_sec, remaining)

@@ -936,9 +936,7 @@ def test_gateway_upload_call_reuses_stage_file_on_route_retry(tmp_path):
 
     app.start()
     try:
-        with (
-            pytest.MonkeyPatch.context() as monkeypatch,
-        ):
+        with pytest.MonkeyPatch.context() as monkeypatch:
             monkeypatch.setattr("pycloud_parallel.controlplane.gateway_http.upload_staged_files_to_route", _fake_upload)
             monkeypatch.setattr("pycloud_parallel.controlplane.gateway_http.release_uploaded_refs_on_route", _fake_release)
             monkeypatch.setattr(GatewayHttpApp, "_invoke_route", _fake_invoke)

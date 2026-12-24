@@ -6577,9 +6577,10 @@ def test_native_task_pool_wait_for_data_reports_failed_progress_before_reraising
     assert events[-1].last_error == "boom"
 
 
-def test_native_task_pool_async_batch_helpers_exist() -> None:
+def test_native_task_pool_async_batch_helpers_exist(monkeypatch) -> None:
     from pycloud_parallel import TaskPool
 
+    monkeypatch.delattr(asyncio, "to_thread", raising=False)
     session = TaskPool(
         pools={"node-1": SimpleNamespace(owner_client_id="owner", code_version="sha256:test", heartbeat_timeout_sec=30)},
         nodes={},

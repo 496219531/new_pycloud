@@ -53,15 +53,14 @@ def test_jobqueue_transport_policy_stays_fixed_even_when_orchestrator_route_poli
             captured["prepare_policy"] = kwargs["effective_policy"]
             return dict(kwargs["payload"])
 
-        with (
-            patch(
+        with patch(
                 "pycloud_parallel.execution.queue._stage_job_submit_payload_for_transport",
                 side_effect=lambda **kwargs: dict(kwargs["payload"]),
-            ),
+            ), \
             patch(
                 "pycloud_parallel.execution.queue._prepare_job_submit_payload_for_call",
                 side_effect=_capture_prepared_payload,
-            ),
+            ), \
             patch.object(
                 client,
                 "_call_job_orchestrator",
@@ -69,8 +68,7 @@ def test_jobqueue_transport_policy_stays_fixed_even_when_orchestrator_route_poli
                     captured.setdefault("call_policy", kwargs.get("effective_policy")),
                     {"job": {"job_id": "job-1", "status": "WAITING"}},
                 )[1],
-            ),
-        ):
+            ):
             resp = client.submit_job({"entry_module": "job_demo", "runtime": "py3"})
     finally:
         client.close()

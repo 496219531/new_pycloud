@@ -2,6 +2,9 @@ from __future__ import annotations
 
 """Executor compatibility helpers."""
 
+import asyncio
+import contextvars
+import functools
 from typing import Any
 
 
@@ -15,3 +18,11 @@ def _shutdown_executor(executor: Any, *, wait: bool = False, cancel_futures: boo
         if "cancel_futures" not in str(exc):
             raise
         executor.shutdown(wait=wait)
+
+
+async def _to_thread(func, /, *args, **kwargs):
+    """Run blocking work in a thread, preserving the caller's context on Python 3.8."""
+    loop = asyncio.get_running_loop()
+    context = contextvars.copy_context()
+    call = functools.partial(context.run, func, *args, **kwargs)
+    return await loop.run_in_executor(None, call)

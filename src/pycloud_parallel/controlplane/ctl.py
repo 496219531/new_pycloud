@@ -854,7 +854,10 @@ def _normalize_control_addr_for_match(value: str) -> str:
     netloc = str(parsed.netloc or "").strip()
     if netloc:
         return netloc.rstrip("/")
-    return text.removeprefix("http://").removeprefix("https://").rstrip("/")
+    for prefix in ("http://", "https://"):
+        if text.startswith(prefix):
+            text = text[len(prefix):]
+    return text.rstrip("/")
 
 
 def _wait_node_registered(
@@ -2276,7 +2279,8 @@ def _collect_code_cache_rows(
     for meta_path in sorted(codes_dir.glob("*/subversions/*/meta.json")):
         meta = _load_json(meta_path)
         code_version = str(meta.get("code_version", "") or "").strip()
-        code_digest = code_version.removeprefix("sha256:").split(".", 1)[0].strip().lower()
+        digest_text = code_version[len("sha256:"):] if code_version.startswith("sha256:") else code_version
+        code_digest = digest_text.split(".", 1)[0].strip().lower()
         entry_module = str(meta.get("entry_module", "") or "").strip()
         entry_callable = str(meta.get("entry_callable", "") or "").strip()
         if not code_version or not code_digest or not entry_module:

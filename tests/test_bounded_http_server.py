@@ -2,9 +2,14 @@ from __future__ import annotations
 
 import http.client
 from http.server import BaseHTTPRequestHandler
+import logging
+import os
 import socket
+import struct
 import threading
 import time
+
+import pytest
 
 from pycloud_parallel.controlplane.bounded_http_server import BoundedThreadPoolHTTPServer
 from pycloud_parallel.controlplane.client_transport import _encode_http_json_body
@@ -26,6 +31,92 @@ def _open_request(port: int) -> socket.socket:
     request.settimeout(2.0)
     request.sendall(b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
     return request
+
+
+def test_client_reset_while_reading_request_logs_reason_and_keeps_server_available(caplog, capsys):
+    reading_request = threading.Event()
+
+    class _Handler(BaseHTTPRequestHandler):
+        def handle(self):
+            reading_request.set()
+            super().handle()
+
+        def do_GET(self):  # noqa: N802
+            self.send_response(200)
+            self.send_header("Content-Length", "2")
+            self.end_headers()
+            self.wfile.write(b"ok")
+
+        def log_message(self, _format, *args):  # noqa: A002
+            return
+
+    server = BoundedThreadPoolHTTPServer(("127.0.0.1", 0), _Handler, max_workers=1)
+    serve_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    serve_thread.start()
+    client = None
+    connection = None
+    caplog.set_level(logging.WARNING, logger="pycloud_parallel.controlplane.bounded_http_server")
+    try:
+        client = socket.create_connection(server.server_address, timeout=2)
+        assert reading_request.wait(timeout=2)
+        # Closing with linger=0 sends TCP RST, as an interrupted client can do.
+        client.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER,
+                          struct.pack("hh" if os.name == "nt" else "ii", 1, 0))
+        client.close()
+        _wait_until(lambda: "client connection disconnected" in caplog.text)
+        _wait_until(lambda: not server._active_requests)
+        assert "client=127.0.0.1:" in caplog.text
+        assert "client restart/exit" in caplog.text
+        assert "ConnectionResetError" in caplog.text
+        assert "Traceback" not in capsys.readouterr().err
+
+        # The one-worker server must accept another request after the reset.
+        connection = http.client.HTTPConnection(*server.server_address, timeout=2)
+        connection.request("GET", "/")
+        assert connection.getresponse().read() == b"ok"
+    finally:
+        if client is not None:
+            client.close()
+        if connection is not None:
+            connection.close()
+        server.shutdown()
+        server.server_close()
+        serve_thread.join(timeout=2)
+
+
+@pytest.mark.parametrize("error", [
+    ConnectionResetError(10054, "connection reset"),
+    ConnectionAbortedError(10053, "connection aborted"),
+    BrokenPipeError("broken pipe"),
+    OSError(10054, "Windows connection reset"),
+])
+def test_known_disconnects_include_client_and_error_code_without_traceback(error, caplog, capsys):
+    server = object.__new__(BoundedThreadPoolHTTPServer)
+    server.server_address = ("10.168.20.16", 5125)
+    try:
+        raise error
+    except OSError:
+        server.handle_error(None, ("10.168.20.13", 53491))
+    assert "client=10.168.20.13:53491" in caplog.text
+    assert "server=10.168.20.16:5125" in caplog.text
+    assert type(error).__name__ in caplog.text
+    if error.errno is not None:
+        assert f"code={error.errno}" in caplog.text
+    assert "Traceback" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("error", [RuntimeError("handler failed"), PermissionError("access denied")])
+def test_unexpected_server_errors_still_print_tracebacks(error, caplog, capsys):
+    server = object.__new__(BoundedThreadPoolHTTPServer)
+    server.server_address = ("10.168.20.16", 5125)
+    try:
+        raise error
+    except Exception:
+        server.handle_error(None, ("10.168.20.13", 53491))
+    stderr = capsys.readouterr().err
+    assert "Traceback" in stderr
+    assert type(error).__name__ in stderr
+    assert "client connection disconnected" not in caplog.text
 
 
 def test_bounded_http_server_caps_workers_and_rejects_overload() -> None:

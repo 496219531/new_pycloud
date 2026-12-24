@@ -88,6 +88,59 @@ def test_modern_annotations_are_postponed_for_python38_imports():
     assert offenders == []
 
 
+def test_all_project_python_files_parse_with_python38_grammar():
+    for directory in ("src", "tests", "examples", "scripts"):
+        for path in (REPO_ROOT / directory).rglob("*.py"):
+            ast.parse(path.read_text(encoding="utf-8-sig"), filename=str(path), feature_version=8)
+
+
+def test_python39_runtime_apis_are_not_used():
+    offenders = []
+    for path in SOURCE_ROOT.rglob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Attribute) and node.attr in {"to_thread", "removeprefix", "removesuffix"}:
+                offenders.append(f"{path.relative_to(REPO_ROOT)}:{node.lineno}")
+    assert offenders == []
+
+
+def test_to_thread_preserves_context_and_runs_off_event_loop(monkeypatch):
+    import asyncio
+    import contextvars
+    import threading
+    from pycloud_parallel.runtime.executors import _to_thread
+
+    monkeypatch.delattr(asyncio, "to_thread", raising=False)
+    value = contextvars.ContextVar("value", default="unset")
+    caller_thread = threading.get_ident()
+
+    def work(arg, *, suffix):
+        observed = value.get()
+        value.set("worker")
+        return observed + arg + suffix, threading.get_ident()
+
+    async def run():
+        value.set("caller")
+        result, worker_thread = await _to_thread(work, "-arg", suffix="-suffix")
+        assert result == "caller-arg-suffix"
+        assert worker_thread != caller_thread
+        assert value.get() == "caller"
+
+    asyncio.run(run())
+
+
+def test_to_thread_propagates_worker_exception():
+    import asyncio
+    import pytest
+    from pycloud_parallel.runtime.executors import _to_thread
+
+    def work():
+        raise ValueError("worker failed")
+
+    with pytest.raises(ValueError, match="worker failed"):
+        asyncio.run(_to_thread(work))
+
+
 def test_py39_builtin_generics_are_not_evaluated_at_runtime_for_python38():
     offenders = []
     for path in SOURCE_ROOT.rglob("*.py"):

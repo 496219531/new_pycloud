@@ -3,8 +3,13 @@ from __future__ import annotations
 """HTTP server with a fixed daemon worker pool and bounded pending work."""
 
 from http.server import HTTPServer
+from contextlib import suppress
+from functools import wraps
+import errno
+import logging
 import queue
 import socket
+import sys
 import threading
 import time
 from typing import Any, Optional, Set, Tuple, Type
@@ -13,7 +18,36 @@ from typing import Any, Optional, Set, Tuple, Type
 DEFAULT_HTTP_MAX_WORKERS = 32
 DEFAULT_HTTP_QUEUE_CAPACITY = 128
 DEFAULT_KEEPALIVE_IDLE_TIMEOUT_SEC = 0.5
+DEFAULT_RESPONSE_WRITE_TIMEOUT_SEC = 60.0
 DEFAULT_SHUTDOWN_WORKER_GRACE_SEC = 0.2
+logger = logging.getLogger(__name__)
+
+
+def _is_client_disconnect_error(exc: BaseException) -> bool:
+    if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+        return True
+    if isinstance(exc, OSError):
+        return (
+            exc.errno in (errno.EPIPE, errno.ECONNRESET, errno.ECONNABORTED)
+            or getattr(exc, "winerror", None) in (10053, 10054)
+            or exc.errno in (10053, 10054)
+        )
+    return False
+
+
+def _response_write_timeout(send):
+    """Give active responses their own timeout, then restore keepalive policy."""
+    @wraps(send)
+    def wrapped(handler, *args, **kwargs):
+        connection = handler.connection
+        previous_timeout = connection.gettimeout()
+        connection.settimeout(DEFAULT_RESPONSE_WRITE_TIMEOUT_SEC)
+        try:
+            return send(handler, *args, **kwargs)
+        finally:
+            with suppress(OSError):
+                connection.settimeout(previous_timeout)
+    return wrapped
 
 
 class BoundedThreadPoolHTTPServer(HTTPServer):
@@ -99,6 +133,23 @@ class BoundedThreadPoolHTTPServer(HTTPServer):
             with self._requests_lock:
                 self._active_requests.discard(request)
             self._request_slots.release()
+
+    def handle_error(self, request: socket.socket, client_address: Tuple[str, int]) -> None:
+        """Explain a dropped HTTP connection without hiding server-side failures."""
+        exc = sys.exc_info()[1]
+        if exc is not None and _is_client_disconnect_error(exc):
+            error_code = getattr(exc, "winerror", None) or getattr(exc, "errno", None)
+            logger.warning(
+                "[HTTP] client connection disconnected client=%s:%s server=%s:%s "
+                "error=%s code=%s; possible causes: client restart/exit, "
+                "request cancellation, or network interruption; "
+                "only this HTTP connection is being closed",
+                client_address[0], client_address[1],
+                self.server_address[0], self.server_address[1],
+                type(exc).__name__, error_code,
+            )
+            return
+        super().handle_error(request, client_address)
 
     def server_close(self) -> None:
         with self._close_lock:
